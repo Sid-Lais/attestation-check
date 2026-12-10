@@ -56,6 +56,9 @@ def from_dict(data: Dict[str, Any]) -> OLLMReceipt:
     Raises:
         ValueError: If required fields are missing.
     """
+    if not isinstance(data, dict):
+        raise ValueError("Receipt JSON must be an object")
+
     # Detect explorer API format: { "message": { ... }, "found": true }
     if "message" in data and "found" in data:
         return _parse_explorer_format(data)

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tee_verify.formats.ollm import from_file, from_dict, from_request_id
+from tee_verify.formats.ollm import from_dict, from_file, from_request_id
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 OLLM_JSON_PATH = FIXTURES_DIR / "real_ollm_request.json"
@@ -54,3 +54,21 @@ def test_from_dict_empty():
     receipt = from_dict({})
     assert receipt.tdx_quote_hex == ""
     assert receipt.gpu_certificates == []
+
+
+def test_non_object_json_is_rejected():
+    with pytest.raises(ValueError):
+        from_dict([1, 2, 3])
+
+
+def test_cli_reports_unreadable_receipt_without_traceback(tmp_path):
+    from click.testing import CliRunner
+
+    from tee_verify.cli import verify
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    result = CliRunner().invoke(verify, ["--ollm-json", str(bad), "--offline"])
+    assert result.exit_code == 1
+    assert "Cannot read receipt" in result.output
+    assert "Traceback" not in result.output

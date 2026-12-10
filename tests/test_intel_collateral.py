@@ -40,7 +40,7 @@ SEAM_ATTRS = bytes.fromhex(QUOTE.seam_attributes)
 
 
 def _tcb():
-    return C.verify_signed_collateral(TCB_RAW, "tcbInfo", TCB_CHAIN, ROOTS, AT)
+    return C.verify_signed_collateral(TCB_RAW, "tcbInfo", TCB_CHAIN, ROOTS, AT)[0]
 
 
 def _pck():
@@ -69,7 +69,9 @@ def test_pck_sgx_extension_fields():
 
 def test_genuine_collateral_verifies():
     assert _tcb()["id"] == "TDX"
-    assert C.verify_signed_collateral(QE_RAW, "enclaveIdentity", QE_CHAIN, ROOTS, AT)["id"] == "TD_QE"
+    body, signer = C.verify_signed_collateral(QE_RAW, "enclaveIdentity", QE_CHAIN, ROOTS, AT)
+    assert body["id"] == "TD_QE"
+    assert signer.subject.rfc4514_string().endswith("CN=Intel SGX TCB Signing")
 
 
 def test_modified_collateral_is_rejected():
@@ -159,7 +161,7 @@ def test_unknown_tcb_status_is_rejected():
 
 
 def _qe():
-    return C.verify_signed_collateral(QE_RAW, "enclaveIdentity", QE_CHAIN, ROOTS, AT)
+    return C.verify_signed_collateral(QE_RAW, "enclaveIdentity", QE_CHAIN, ROOTS, AT)[0]
 
 
 def test_genuine_qe_matches_identity():
@@ -193,6 +195,11 @@ def test_qe_debug_attribute_is_rejected():
 def test_genuine_chain_is_not_revoked():
     C.check_not_revoked(PCK_CHAIN[0], PCK_CHAIN[1], (COL / "pck_platform.crl").read_bytes(), AT)
     C.check_not_revoked(PCK_CHAIN[1], PCK_CHAIN[2], (COL / "intel_root.crl").read_bytes(), AT)
+
+
+def test_tcb_signing_certificate_is_not_revoked():
+    _, signer = C.verify_signed_collateral(TCB_RAW, "tcbInfo", TCB_CHAIN, ROOTS, AT)
+    C.check_not_revoked(signer, ROOTS[0], (COL / "intel_root.crl").read_bytes(), AT)
 
 
 def test_stale_crl_is_rejected():

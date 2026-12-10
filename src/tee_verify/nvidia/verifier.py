@@ -7,14 +7,14 @@ from typing import Optional
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 
-from tee_verify.models import NvidiaGPUVerificationResult, NvidiaEvidence
-from tee_verify.pki import ChainError, load_pinned_roots, verify_chain
-from tee_verify.nvidia.parser import parse_cert_chain, parse_evidence
+from tee_verify.models import NvidiaEvidence, NvidiaGPUVerificationResult
 from tee_verify.nvidia.ocsp import check_chain_ocsp
+from tee_verify.nvidia.parser import parse_cert_chain, parse_evidence
 from tee_verify.nvidia.rim import RIMError, fetch_rim, fetch_vbios_rim, validate_measurements
+from tee_verify.pki import ChainError, load_pinned_roots, verify_chain
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ def verify_gpu(
     try:
         return _verify_gpu(cert_data, evidence_data, gpu_index, architecture, offline)
     except Exception as e:
-        logger.exception("NVIDIA GPU %d verification failed", gpu_index)
+        logger.warning("NVIDIA GPU %d verification failed: %s", gpu_index, e)
         return NvidiaGPUVerificationResult(
             status="FAILED",
             gpu_index=gpu_index,

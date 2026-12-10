@@ -18,11 +18,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tools
-        run: pip install build
+      - name: Install
+        run: pip install -e ".[dev]" build
+
+      - name: Lint
+        run: ruff check src/ tests/
+
+      - name: Test
+        run: pytest tests/ -v --tb=short
 
       - name: Build package
         run: python -m build
+
+      - name: Check the wheel ships the pinned roots
+        run: |
+          for f in intel_root_ca.pem nvidia_root_ca.pem nvidia_rim_root_ca.pem; do
+            unzip -l dist/*.whl | grep -q "certs/$f" || { echo "missing $f"; exit 1; }
+          done
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

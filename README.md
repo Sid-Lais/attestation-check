@@ -62,7 +62,7 @@ tee-verify --ollm-json receipt.json \
   --expected-mrtd <hex> --expected-mrconfigid <hex> --expected-rtmr 3=<hex>
 ```
 
-Without `--expected-nonce` a replayed receipt verifies, and without measurement pins the workload identity is unchecked. Out of scope: Ed25519 and NEAR "ephemeral" key-mode signer bindings (these fail closed), and TDX 1.5 `TEE_TCB_SVN2` evaluation.
+Without `--expected-nonce` a replayed receipt verifies, and without measurement pins the workload identity is unchecked. Unsupported inputs fail closed rather than being skipped: quote versions other than 4 (including TDX 1.5 v5 quotes), Ed25519 signers, and NEAR "ephemeral" key-mode report-data layouts.
 
 ## How It Works
 
@@ -70,13 +70,13 @@ A TEE attestation receipt contains two independent proofs:
 
 1. The **Intel TDX quote** proves the CPU is running inside a genuine Trust Domain with a specific software measurement (MRTD). The quote is signed by Intel's Quoting Enclave using a Platform Certification Key traceable to Intel's root of trust.
 
-2. The **NVIDIA GPU evidence** proves each GPU in the cluster is a genuine NVIDIA device running verified firmware. Each GPU produces an SPDM measurement report signed by its device-specific attestation key, with a certificate chain rooted in NVIDIA's PKI. The firmware measurements are cross-checked against NVIDIA's signed Reference Integrity Manifests for both the GPU driver and GPU BIOS, confirming no firmware component has been modified.
+2. The **NVIDIA GPU evidence** proves each GPU in the cluster is a genuine NVIDIA device running verified firmware. Each GPU produces an SPDM measurement report signed by its device-specific attestation key, with a certificate chain that must end in a pinned NVIDIA root. The firmware measurements are cross-checked against NVIDIA's signed Reference Integrity Manifests for both the GPU driver and GPU BIOS, confirming no firmware component has been modified.
 
-3. The **model identity signature** proves the declared signing authority attested to this specific inference. The signature is verified using ECDSA recovery over the request and response hashes embedded in the receipt.
+3. The **model identity signature** proves the key that the TDX quote attests to signed this specific request and response. The signer is recovered by ECDSA over the request and response hashes in the receipt, and must be bound to the quote's authenticated REPORT_DATA; a valid signature from any other key is rejected.
 
 The receipts are cryptographically bound together by a shared nonce: the GPU attestation nonce must appear in the TDX quote's REPORT_DATA field, proving both attestations were generated in the same session.
 
-`tee-verify` checks all of this independently, no vendor SDKs, no trust assumptions.
+`tee-verify` checks all of this independently, with no vendor SDKs. Trust is anchored only in the pinned Intel and NVIDIA root certificates bundled with the package.
 
 ## Verification Flow
 
@@ -92,33 +92,34 @@ flowchart TD
     Parse --> Identity["Model Identity"]
 
     %% ── Intel TDX ──
-    TDX --> TDX_Parse["Parse DCAP Quote v4"]
-    TDX_Parse --> TDX_Sig["Verify ECDSA-P256 Signature"]
-    TDX_Sig --> TDX_Cert["Validate PCK Certificate Chain\nvs Intel Root CA"]
-    TDX_Cert --> TDX_TCB["Check TCB Status"]
-    TDX_TCB -.->|online| Intel_PCS[("Intel PCS API")]
+    TDX --> TDX_Parse["Parse DCAP Quote v4\n(structured signature data)"]
+    TDX_Parse --> TDX_Cert["PCK chain → pinned\nIntel SGX Root CA"]
+    TDX_Cert --> TDX_QE["PCK signs QE report;\nQE is Intel's TDX QE;\nQE report commits to attestation key"]
+    TDX_QE --> TDX_Sig["Attestation key signs\nTD report; not a debug TD"]
+    TDX_Sig --> TDX_TCB["Online: CRLs, signed TCB Info,\nsigned QE Identity → TCB status"]
+    TDX_TCB -.->|online| Intel_PCS[("Intel PCS / CRLs")]
     TDX_TCB --> TDX_Result{{"TDX: VERIFIED"}}
 
     %% ── NVIDIA GPUs ──
-    NVIDIA --> GPU_Cert["Validate Certificate Chain\nDevice → NVIDIA Root CA"]
-    GPU_Cert --> GPU_OCSP["Check OCSP Revocation"]
+    NVIDIA --> GPU_Cert["Device chain → pinned\nNVIDIA Device Identity root"]
+    GPU_Cert --> GPU_Sig["SPDM signature over request nonce\n+ measurements (≥1 measurement)"]
+    GPU_Sig --> GPU_OCSP["Online: authenticated OCSP\nfor the CA chain"]
     GPU_OCSP -.->|online| NVIDIA_OCSP[("NVIDIA OCSP")]
-    GPU_OCSP --> GPU_Sig["Verify SPDM Evidence Signature"]
-    GPU_Sig --> GPU_Driver["Driver RIM: 22 Measurements"]
+    GPU_OCSP --> GPU_Driver["Driver RIM (XML signature\nverified): 22 measurements"]
     GPU_Driver -.->|fetch| RIM_Service[("NVIDIA RIM Service")]
-    GPU_Driver --> GPU_VBIOS["VBIOS RIM: 10-11 Measurements"]
+    GPU_Driver --> GPU_VBIOS["VBIOS RIM (XML signature\nverified): 10-12 measurements"]
     GPU_VBIOS -.->|fetch| RIM_Service
     GPU_VBIOS --> GPU_Result{{"GPU: VERIFIED"}}
 
     %% ── Session Binding ──
-    Binding --> Nonce_Check["Compare TDX REPORT_DATA Nonce\nvs GPU Evidence Nonce"]
+    Binding --> Nonce_Check["TDX REPORT_DATA nonce ==\nsigned GPU nonce (and\n--expected-nonce, if set)"]
     Nonce_Check --> Binding_Result{{"Binding: VERIFIED"}}
 
     %% ── Model Identity ──
     Identity --> Sig_Parse["Extract request_hash,\nresponse_hash, signature"]
     Sig_Parse --> Reconstruct["Reconstruct signed message\nmodel:req_hash:resp_hash"]
     Reconstruct --> ECDSA["EIP-191 ECDSA Recovery"]
-    ECDSA --> Addr_Match["Recovered address\n== declared signer?"]
+    ECDSA --> Addr_Match["Recovered signer bound to\nverified TDX REPORT_DATA?"]
     Addr_Match --> Identity_Result{{"Identity: VERIFIED"}}
 
     %% ── Final Composite ──

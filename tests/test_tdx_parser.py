@@ -1,7 +1,8 @@
 """Tests for TDX DCAP Quote v4 parser."""
 
-import pytest
 from pathlib import Path
+
+import pytest
 
 from tee_verify.formats.ollm import from_file
 from tee_verify.tdx.parser import parse_quote

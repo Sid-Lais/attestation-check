@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from tee_verify.formats.ollm import from_file
-from tee_verify.verifier import verify_from_receipt, verify_composite
+from tee_verify.verifier import verify_composite, verify_from_receipt
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 OLLM_JSON_PATH = FIXTURES_DIR / "real_ollm_request.json"

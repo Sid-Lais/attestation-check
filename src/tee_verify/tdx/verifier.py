@@ -10,8 +10,8 @@ from typing import Optional
 import requests
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 from tee_verify.models import TDXVerificationResult
 from tee_verify.pki import ChainError, load_pinned_roots, verify_chain
@@ -64,7 +64,7 @@ def verify_tdx_quote(
     try:
         return _verify(quote_data, offline, allow_debug)
     except Exception as e:
-        logger.exception("TDX verification failed")
+        logger.warning("TDX verification failed: %s", e)
         return TDXVerificationResult(
             status="FAILED",
             error=str(e),
@@ -268,17 +268,34 @@ def _check_collateral(
     roots = load_pinned_roots(_INTEL_ROOT_CA_FILE)
     leaf = pck_certs[0]
 
-    # Revocation: each cert in the chain below the root against its issuer's CRL.
-    for cert, issuer in zip(pck_certs[:-1], pck_certs[1:]):
+    # Each CRL is fetched once; the Intel root CRL covers several certificates.
+    crls: dict[str, bytes] = {}
+
+    def assert_not_revoked(cert: x509.Certificate, issuer: x509.Certificate) -> None:
         urls = collateral.crl_urls(cert)
         if not urls:
-            raise collateral.CollateralError(f"No CRL distribution point in {cert.subject.rfc4514_string()}")
-        collateral.check_not_revoked(cert, issuer, pcs.fetch_crl(urls[0]), at)
+            raise collateral.CollateralError(
+                f"No CRL distribution point in {cert.subject.rfc4514_string()}"
+            )
+        if urls[0] not in crls:
+            crls[urls[0]] = pcs.fetch_crl(urls[0])
+        collateral.check_not_revoked(cert, issuer, crls[urls[0]], at)
+
+    # Revocation: each cert in the PCK chain below the root against its issuer's CRL.
+    for cert, issuer in zip(pck_certs[:-1], pck_certs[1:]):
+        assert_not_revoked(cert, issuer)
+
+    def signer_not_revoked(signer: x509.Certificate) -> None:
+        issuer = next((r for r in roots if r.subject == signer.issuer), None)
+        if issuer is None:
+            raise collateral.CollateralError("Collateral signer has no pinned issuer")
+        assert_not_revoked(signer, issuer)
 
     pck_fields = collateral.parse_pck_sgx_extension(leaf)
 
     raw, chain = pcs.fetch_tcb_info(pck_fields["fmspc"])
-    tcb_info = collateral.verify_signed_collateral(raw, "tcbInfo", chain, roots, at)
+    tcb_info, signer = collateral.verify_signed_collateral(raw, "tcbInfo", chain, roots, at)
+    signer_not_revoked(signer)
     status = collateral.evaluate_tcb(
         tcb_info,
         pck_fields,
@@ -289,6 +306,7 @@ def _check_collateral(
     )
 
     raw, chain = pcs.fetch_qe_identity()
-    identity = collateral.verify_signed_collateral(raw, "enclaveIdentity", chain, roots, at)
+    identity, signer = collateral.verify_signed_collateral(raw, "enclaveIdentity", chain, roots, at)
+    signer_not_revoked(signer)
     qe_status = collateral.evaluate_qe_identity(identity, quote.qe_report, at)
     return collateral._worse(status, qe_status)

@@ -7,7 +7,6 @@ from typing import List
 
 from tee_verify.models import TDXQuote
 
-
 # TDX Quote v4 structure offsets
 _HEADER_SIZE = 48
 _TD_BODY_SIZE = 584

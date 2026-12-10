@@ -1,7 +1,7 @@
 """Tests for session binding (nonce cross-check)."""
 
 from tee_verify.binding import verify_nonce_binding
-from tee_verify.models import TDXVerificationResult, NvidiaGPUVerificationResult
+from tee_verify.models import NvidiaGPUVerificationResult, TDXVerificationResult
 
 NONCE = "3b2b40a967bd085ef617bf00e75b90beb058a91a563d1ff874d2391690357587"
 

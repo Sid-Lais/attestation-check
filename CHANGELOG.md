@@ -24,9 +24,14 @@ Upgrade from 1.0.0 is strongly recommended: 1.0.0 could report `VERIFIED` for fo
 - **Debug TDs are rejected** by default (`--allow-debug` to opt in). An all-zero REPORTDATA nonce can no longer bind GPU evidence.
 - **Receipts must carry both TDX and GPU evidence.** Stripping the GPU evidence no longer yields `VERIFIED` (`--allow-no-gpu` to relax).
 
+- The Intel TCB Signing certificate is checked against the Intel root CRL.
+- Unreadable or non-object receipt JSON gives a clean CLI error instead of a traceback.
+
 ### Added
 
 - `VerificationPolicy` and CLI flags `--expected-nonce`, `--expected-mrtd`, `--expected-mrconfigid`, `--expected-rtmr`: pin the session nonce (replay protection) and the expected workload measurements.
+- Regression fixtures captured from live NEAR AI infrastructure (fresh `UpToDate` quotes, TLS-fingerprint signer binding, live GPU evidence).
+- CI and publish workflows pin an explicit ruff rule set, run lint and tests before publishing, and check that the built wheel ships the pinned roots.
 - PPID is now populated from the PCK certificate (it was always empty).
 
 ### Changed

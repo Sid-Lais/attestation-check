@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-from tee_verify.models import TDXVerificationResult, NvidiaGPUVerificationResult
+from tee_verify.models import NvidiaGPUVerificationResult, TDXVerificationResult
 
 
 def verify_nonce_binding(

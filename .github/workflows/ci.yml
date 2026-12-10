@@ -31,3 +31,11 @@ jobs:
 
       - name: Test
         run: pytest tests/ -v --tb=short
+
+      - name: Check the wheel ships the pinned roots
+        run: |
+          pip install build
+          python -m build --wheel
+          for f in intel_root_ca.pem nvidia_root_ca.pem nvidia_rim_root_ca.pem; do
+            unzip -l dist/*.whl | grep -q "certs/$f" || { echo "missing $f"; exit 1; }
+          done

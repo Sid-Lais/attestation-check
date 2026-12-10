@@ -245,7 +245,9 @@ def _verify_rim_signature(xml_bytes: bytes, at: Optional[datetime]):
     if any(k.startswith(f"{{{_NS_XML}}}") for el in root.iter() for k in el.attrib):
         raise RIMError("RIM uses xml:* attributes")
 
-    ds = lambda tag: f"{{{_NS_DS}}}{tag}"  # noqa: E731
+    def ds(tag: str) -> str:
+        return f"{{{_NS_DS}}}{tag}"
+
     sigs = list(root.iter(ds("Signature")))
     if len(sigs) != 1 or sigs[0].getparent() is not root:
         raise RIMError("RIM must carry exactly one enveloped signature")

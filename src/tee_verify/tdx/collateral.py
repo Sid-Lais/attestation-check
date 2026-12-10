@@ -175,12 +175,12 @@ def verify_signed_collateral(
     issuer_chain_pem: str,
     roots: Sequence[x509.Certificate],
     at: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Verify an Intel-signed JSON envelope and return its body.
+) -> Tuple[Dict[str, Any], x509.Certificate]:
+    """Verify an Intel-signed JSON envelope; return (body, signer certificate).
 
     Checks the issuer chain (pinned root, validity, CA flags), that the signer
     is Intel's TCB Signing certificate, and the ECDSA-P256/SHA-256 signature
-    over the exact body bytes.
+    over the exact body bytes. The caller must still check the signer's CRL.
     """
     body_raw, body, sig_hex = _split_signed(raw_text, body_key)
     try:
@@ -210,7 +210,7 @@ def verify_signed_collateral(
         key.verify(der, body_raw.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
     except (InvalidSignature, ValueError) as e:
         raise CollateralError(f"Collateral signature is invalid: {e}") from e
-    return body
+    return body, signer
 
 
 def _parse_time(value: str) -> datetime:
@@ -295,7 +295,7 @@ def evaluate_tcb(
             raise CollateralError(f"No TDX module identity {wanted} in TCB info")
         module_svn = tee_tcb_svn[0]
         mlevel = next(
-            (l for l in identity.get("tcbLevels", []) if module_svn >= l.get("tcb", {}).get("isvsvn", 0)),
+            (lvl for lvl in identity.get("tcbLevels", []) if module_svn >= lvl.get("tcb", {}).get("isvsvn", 0)),
             None,
         )
         if mlevel is None:
@@ -338,7 +338,7 @@ def evaluate_qe_identity(
 
     isvsvn = int.from_bytes(qe_report[258:260], "little")
     level = next(
-        (l for l in identity.get("tcbLevels", []) if isvsvn >= l.get("tcb", {}).get("isvsvn", 0)),
+        (lvl for lvl in identity.get("tcbLevels", []) if isvsvn >= lvl.get("tcb", {}).get("isvsvn", 0)),
         None,
     )
     if level is None:

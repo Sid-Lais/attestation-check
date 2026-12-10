@@ -9,7 +9,9 @@ from eth_account.messages import encode_defunct
 from tee_verify import verifier
 from tee_verify.formats.ollm import from_file
 from tee_verify.model_identity import (
-    BINDING_PADDED_ADDRESS, BINDING_TLS_HASH, bind_signer_to_report_data,
+    BINDING_PADDED_ADDRESS,
+    BINDING_TLS_HASH,
+    bind_signer_to_report_data,
     verify_model_identity,
 )
 from tee_verify.models import OLLMReceipt, TDXVerificationResult
@@ -30,7 +32,7 @@ ATTACKER = Account.from_key(b"\x22" * 32)
 
 
 def _sign(account, message=MESSAGE) -> str:
-    return "0x" + Account.sign_message(encode_defunct(text=message), account.key).signature.hex()
+    return "0x" + bytes(Account.sign_message(encode_defunct(text=message), account.key).signature).hex()
 
 
 def _padded_report_data(account=MODEL_KEY) -> str:

@@ -101,7 +101,10 @@ def verify(input_path, tdx_quote, nvidia_cert, nvidia_evidence, ollm_json, reque
 def _verify_ollm(path, offline, request_body_path=None, response_body_path=None,
                  tls_cert_fingerprint="", policy=None, require_gpu=True):
     """Verify from an OLLM receipt JSON file."""
-    receipt = load_ollm_receipt(path)
+    try:
+        receipt = load_ollm_receipt(path)
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"Cannot read receipt {path}: {e}") from e
     request_body = Path(request_body_path).read_text(encoding="utf-8") if request_body_path else ""
     response_body = Path(response_body_path).read_text(encoding="utf-8") if response_body_path else ""
     return verify_from_receipt(
@@ -273,7 +276,7 @@ def _print_text_result(result, verbose, offline):
         click.echo()
 
     if offline:
-        click.echo(f"  {_WARN}  Offline mode: Intel PCS and NVIDIA OCSP checks skipped")
+        click.echo(f"  {_WARN}  Offline mode: Intel collateral/CRLs, NVIDIA OCSP and RIM skipped (provenance only)")
         click.echo()
 
     # Final result
