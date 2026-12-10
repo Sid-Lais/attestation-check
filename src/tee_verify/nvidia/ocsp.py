@@ -1,109 +1,152 @@
-"""NVIDIA OCSP certificate revocation checking."""
+"""NVIDIA OCSP certificate revocation checking.
+
+NVIDIA's responder (ocsp.ndis.nvidia.com) serves the CA certificates of the
+device chain, not the per-device leaf. Genuine NVIDIA certificates carry no
+AIA OCSP URL, so the responder URL is a pinned constant and the issuing CA of
+each queried certificate is what authenticates the response.
+"""
 
 from __future__ import annotations
 
 import logging
-from typing import Optional, Tuple
+from datetime import datetime, timezone
+from typing import List, Optional, Tuple
 
 import requests
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.x509 import ocsp
-from cryptography.x509.oid import ExtensionOID, AuthorityInformationAccessOID
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
 logger = logging.getLogger(__name__)
 
 NVIDIA_OCSP_URL = "https://ocsp.ndis.nvidia.com/"
 
 
-def _get_ocsp_url(cert: x509.Certificate) -> Optional[str]:
-    """Extract OCSP URL from cert's AIA extension, or return None."""
+def build_request(cert: x509.Certificate, issuer: x509.Certificate) -> bytes:
+    builder = ocsp.OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA256())
+    return builder.build().public_bytes(serialization.Encoding.DER)
+
+
+def evaluate_response(
+    cert: x509.Certificate,
+    issuer: x509.Certificate,
+    response_der: bytes,
+    at: Optional[datetime] = None,
+) -> Tuple[str, str]:
+    """Authenticate an OCSP response for ``cert`` and return (status, detail).
+
+    The response must be signed by ``issuer`` or by a responder certificate
+    issued by it (OCSP signing EKU), must be about this certificate, and must
+    be current. Anything else is "unknown", never "good".
+    """
+    at = at or datetime.now(timezone.utc)
     try:
-        aia = cert.extensions.get_extension_for_oid(ExtensionOID.AUTHORITY_INFORMATION_ACCESS)
-        for desc in aia.value:
-            if desc.access_method == AuthorityInformationAccessOID.OCSP:
-                return desc.access_location.value
-    except Exception:
-        pass
-    return None
+        resp = ocsp.load_der_ocsp_response(response_der)
+    except ValueError as e:
+        return "unknown", f"Unparsable OCSP response: {e}"
+    if resp.response_status != ocsp.OCSPResponseStatus.SUCCESSFUL:
+        return "unknown", f"OCSP response status: {resp.response_status.name}"
+
+    if resp.serial_number != cert.serial_number:
+        return "unknown", "OCSP response is for a different certificate"
+    if resp.issuer_key_hash != _key_hash(issuer, resp.hash_algorithm):
+        return "unknown", "OCSP response names a different issuer"
+
+    responder = _responder_cert(resp, issuer, at)
+    if responder is None:
+        return "unknown", "OCSP response is not signed by the issuer or its delegated responder"
+    if not _signature_valid(responder, resp):
+        return "unknown", "OCSP response signature is invalid"
+
+    if resp.next_update_utc is None or not (resp.this_update_utc <= at <= resp.next_update_utc):
+        return "unknown", "OCSP response is not current"
+
+    if resp.certificate_status == ocsp.OCSPCertStatus.GOOD:
+        return "good", "Certificate is valid"
+    if resp.certificate_status == ocsp.OCSPCertStatus.REVOKED:
+        return "revoked", f"Certificate revoked at {resp.revocation_time_utc}"
+    return "unknown", "OCSP status unknown"
 
 
 def check_ocsp(
     cert: x509.Certificate,
     issuer: x509.Certificate,
     timeout: int = 15,
+    at: Optional[datetime] = None,
 ) -> Tuple[str, str]:
-    """Check certificate revocation status via OCSP.
-
-    Uses the OCSP URL from the cert's AIA extension. If no AIA OCSP URL is
-    present, returns ("skipped", ...) rather than guessing a URL.
-
-    Args:
-        cert: The certificate to check.
-        issuer: The issuer certificate.
-        timeout: Request timeout in seconds.
-
-    Returns:
-        Tuple of (status, detail) where status is "good", "revoked", "unknown",
-        or "skipped".
-    """
-    ocsp_url = _get_ocsp_url(cert)
-    if not ocsp_url:
-        return "skipped", "No OCSP URL in certificate"
-
+    """Query NVIDIA's OCSP responder for ``cert`` and authenticate the answer."""
     try:
-        builder = ocsp.OCSPRequestBuilder()
-        builder = builder.add_certificate(cert, issuer, hashes.SHA256())
-        ocsp_request = builder.build()
-        ocsp_request_data = ocsp_request.public_bytes(serialization.Encoding.DER)
-
         resp = requests.post(
-            ocsp_url,
-            data=ocsp_request_data,
+            NVIDIA_OCSP_URL,
+            data=build_request(cert, issuer),
             headers={"Content-Type": "application/ocsp-request"},
             timeout=timeout,
         )
         resp.raise_for_status()
-
-        ocsp_response = ocsp.load_der_ocsp_response(resp.content)
-
-        if ocsp_response.response_status != ocsp.OCSPResponseStatus.SUCCESSFUL:
-            return "unknown", f"OCSP response status: {ocsp_response.response_status.name}"
-
-        cert_status = ocsp_response.certificate_status
-        if cert_status == ocsp.OCSPCertStatus.GOOD:
-            return "good", "Certificate is valid"
-        elif cert_status == ocsp.OCSPCertStatus.REVOKED:
-            return "revoked", f"Certificate revoked at {ocsp_response.revocation_time}"
-        else:
-            return "unknown", "OCSP status unknown"
-
     except requests.RequestException as e:
         logger.warning("OCSP request failed: %s", e)
         return "unknown", f"OCSP request failed: {e}"
-    except Exception as e:
-        logger.warning("OCSP check error: %s", e)
-        return "unknown", f"OCSP check error: {e}"
+    return evaluate_response(cert, issuer, resp.content, at)
 
 
 def check_chain_ocsp(
     certs: list[x509.Certificate],
     timeout: int = 15,
-) -> list[Tuple[str, str]]:
-    """Check OCSP revocation status for the leaf certificate only.
+    at: Optional[datetime] = None,
+) -> List[Tuple[str, str]]:
+    """Check every CA certificate of a chain (``[leaf, ICA..., root]``).
 
-    NVIDIA's OCSP responder (ocsp.ndis.nvidia.com) handles device-level
-    (leaf) certificates. Intermediate and root CAs use CRL instead of OCSP.
-
-    Args:
-        certs: Certificate chain ordered [leaf, intermediate..., root].
-        timeout: Request timeout in seconds.
-
-    Returns:
-        List with a single (status, detail) tuple for the leaf cert, or
-        empty list if the chain has fewer than 2 certificates.
+    The leaf (served by no responder) and the pinned root are not queried.
+    Returns one (status, detail) per intermediate CA, in chain order.
     """
-    if len(certs) < 2:
-        return []
-    status, detail = check_ocsp(certs[0], certs[1], timeout=timeout)
-    return [(status, detail)]
+    return [
+        check_ocsp(certs[i], certs[i + 1], timeout=timeout, at=at)
+        for i in range(1, len(certs) - 1)
+    ]
+
+
+def _key_hash(issuer: x509.Certificate, algorithm: hashes.HashAlgorithm) -> bytes:
+    key = issuer.public_key()
+    if not isinstance(key, ec.EllipticCurvePublicKey):
+        return b""
+    h = hashes.Hash(algorithm)
+    h.update(
+        key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    )
+    return h.finalize()
+
+
+def _responder_cert(
+    resp: ocsp.OCSPResponse, issuer: x509.Certificate, at: datetime
+) -> Optional[x509.Certificate]:
+    """Pick the certificate that may sign this response, or None."""
+    for cert in resp.certificates:
+        try:
+            cert.verify_directly_issued_by(issuer)
+            eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        except (InvalidSignature, ValueError, TypeError, x509.ExtensionNotFound):
+            continue
+        if ExtendedKeyUsageOID.OCSP_SIGNING in eku and (
+            cert.not_valid_before_utc <= at <= cert.not_valid_after_utc
+        ):
+            return cert
+    # No delegated responder: the issuer itself must have signed it.
+    return issuer if not resp.certificates else None
+
+
+def _signature_valid(signer: x509.Certificate, resp: ocsp.OCSPResponse) -> bool:
+    key = signer.public_key()
+    try:
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            key.verify(resp.signature, resp.tbs_response_bytes, ec.ECDSA(resp.signature_hash_algorithm))
+        else:
+            key.verify(
+                resp.signature, resp.tbs_response_bytes, padding.PKCS1v15(),
+                resp.signature_hash_algorithm,
+            )
+    except (InvalidSignature, TypeError, ValueError):
+        return False
+    return True

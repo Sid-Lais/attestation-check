@@ -2,40 +2,67 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from pathlib import Path
+from datetime import datetime
 from typing import Optional
 
+import requests
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives import hashes
 
 from tee_verify.models import TDXVerificationResult
+from tee_verify.pki import ChainError, load_pinned_roots, verify_chain
+from tee_verify.tdx import collateral, pcs
 from tee_verify.tdx.parser import parse_quote
-from tee_verify.tdx.pcs import extract_fmspc, fetch_tcb_info, get_tcb_status
 
 logger = logging.getLogger(__name__)
 
-_CERTS_DIR = Path(__file__).parent.parent / "certs"
-_INTEL_ROOT_CA_PATH = _CERTS_DIR / "intel_root_ca.pem"
+_INTEL_ROOT_CA_FILE = "intel_root_ca.pem"
+
+_TEE_TYPE_TDX = 0x81
+_ATT_KEY_ECDSA_P256 = 2
+
+# SGX report body layout (QE report, 384 bytes)
+_QE_REPORT_SIZE = 384
+_QE_ATTRIBUTES_OFF = 48
+_QE_MRSIGNER_OFF = 128
+_QE_ISVPRODID_OFF = 256
+_QE_REPORT_DATA_OFF = 320
+
+# Intel's production TDX Quoting Enclave signer and product ID
+# (matches the "TD_QE" enclave identity published by Intel PCS).
+_INTEL_TDX_QE_MRSIGNER = bytes.fromhex(
+    "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"
+)
+_TDX_QE_ISVPRODID = 2
 
 
 def verify_tdx_quote(
     quote_data: str | bytes,
     offline: bool = False,
+    allow_debug: bool = False,
 ) -> TDXVerificationResult:
     """Verify an Intel TDX DCAP Quote v4.
 
+    Online verification additionally requires current Intel collateral: PCK
+    CRLs, a signed TCB info and a signed QE identity. Any failure to obtain or
+    validate it makes the result FAILED rather than silently skipping.
+
     Args:
         quote_data: Hex string or raw bytes of the TDX quote.
-        offline: If True, skip online TCB info fetch.
+        offline: If True, skip the online collateral checks (TCB status, QE
+            identity, revocation). Offline results prove provenance only.
+        allow_debug: Accept a TD launched in debug mode (its memory is
+            readable by the host, so it is rejected by default).
 
     Returns:
         TDXVerificationResult with verification status and extracted fields.
     """
     try:
-        return _verify(quote_data, offline)
+        return _verify(quote_data, offline, allow_debug)
     except Exception as e:
         logger.exception("TDX verification failed")
         return TDXVerificationResult(
@@ -44,62 +71,44 @@ def verify_tdx_quote(
         )
 
 
-def _verify(quote_data: str | bytes, offline: bool) -> TDXVerificationResult:
-    """Internal verification implementation."""
+def _verify(quote_data: str | bytes, offline: bool, allow_debug: bool) -> TDXVerificationResult:
+    """Internal verification implementation.
+
+    The quote is only trusted once the whole DCAP binding holds:
+
+      Intel SGX Root CA (pinned) -> PCK chain -> PCK signs the QE report ->
+      QE report_data commits to the attestation key -> attestation key signs
+      the TD report. A self-signed quote body proves nothing on its own.
+    """
     quote = parse_quote(quote_data)
 
     rtmr = [quote.rtmr0, quote.rtmr1, quote.rtmr2, quote.rtmr3]
     # The REPORT_DATA field is 64 bytes (128 hex chars):
-    #   - First 32 bytes: application-specific data (e.g., model signing key hash)
+    #   - First 32 bytes: application-specific data (e.g., model signing key binding)
     #   - Second 32 bytes: session nonce (used for GPU attestation binding)
     nonce = quote.report_data[64:128]  # second 32 bytes = session nonce
 
-    # Step 1: Verify PCK certificate chain
-    chain_verified = False
-    pck_certs = []
-    chain_note = None
+    pck_certs: list[x509.Certificate] = []
+    failure = _check_quote_provenance(quote, pck_certs)
 
-    if quote.pck_cert_chain:
-        pck_certs = _parse_pck_certs(quote.pck_cert_chain)
-        if pck_certs:
-            chain_valid, chain_error = _verify_cert_chain(pck_certs)
-            if chain_valid:
-                chain_verified = True
-            else:
-                chain_note = f"Certificate chain: {chain_error}"
-        else:
-            chain_note = "Failed to parse PCK certificates"
-    else:
-        chain_note = "No PCK certificates found in quote (data may be truncated)"
+    if not failure and not allow_debug and int(quote.td_attributes[:2], 16) & 0x01:
+        failure = "TD is running in debug mode"
 
-    # Step 2: Verify ECDSA signature over header + body
-    sig_valid, sig_error = _verify_quote_signature(quote)
-
-    # Step 3: TCB status check (online)
     tcb_status = "Unknown (offline)"
-    if not offline and pck_certs:
-        tcb_status = _check_tcb_status(pck_certs[0], quote.tee_tcb_svn)
+    status = "FAILED" if failure else "VERIFIED"
+    if not failure and not offline:
+        try:
+            tcb_status = _check_collateral(quote, pck_certs)
+        except (collateral.CollateralError, requests.RequestException, ValueError) as e:
+            failure = f"Intel collateral: {e}"
+            status, tcb_status = "FAILED", "Unknown (error)"
+        else:
+            if tcb_status == "Revoked":
+                status, failure = "FAILED", "TCB status is Revoked"
+            elif tcb_status not in ("UpToDate", "SWHardeningNeeded"):
+                status = "TCB_OUT_OF_DATE"
 
-    # Determine status
-    if chain_verified and sig_valid:
-        status = "VERIFIED"
-        if tcb_status in ("OutOfDate", "ConfigurationNeeded"):
-            status = "TCB_OUT_OF_DATE"
-        elif tcb_status == "Revoked":
-            status = "FAILED"
-    elif sig_valid and not chain_verified:
-        # Signature valid but chain not verified (e.g., truncated data)
-        status = "VERIFIED"
-    else:
-        status = "FAILED"
-
-    error = None
-    if not sig_valid:
-        error = f"Quote signature: {sig_error}"
-    elif chain_note and not chain_verified:
-        error = chain_note
-
-    ppid = _extract_ppid(pck_certs[0]) if pck_certs else ""
+    ppid = _ppid(pck_certs[0]) if pck_certs else ""
 
     return TDXVerificationResult(
         status=status,
@@ -115,8 +124,78 @@ def _verify(quote_data: str | bytes, offline: bool) -> TDXVerificationResult:
         ppid=ppid,
         tee_tcb_svn=quote.tee_tcb_svn,
         tcb_status=tcb_status,
-        error=error,
+        error=failure,
     )
+
+
+def _check_quote_provenance(quote, pck_certs: list) -> Optional[str]:
+    """Run every check anchoring the quote to Intel. Returns an error or None.
+
+    Parsed PCK certificates are appended to ``pck_certs`` as a side effect.
+    """
+    if quote.tee_type != _TEE_TYPE_TDX:
+        return f"Not a TDX quote (tee_type=0x{quote.tee_type:x})"
+    if quote.attest_key_type != _ATT_KEY_ECDSA_P256:
+        return f"Unsupported attestation key type {quote.attest_key_type}"
+
+    if not quote.pck_cert_chain:
+        return "No PCK certificate chain in quote"
+    pck_certs.extend(_parse_pck_certs(quote.pck_cert_chain))
+    if len(pck_certs) != len(quote.pck_cert_chain):
+        return "Failed to parse PCK certificates"
+
+    try:
+        verify_chain(pck_certs, load_pinned_roots(_INTEL_ROOT_CA_FILE))
+    except ChainError as e:
+        return f"PCK certificate chain: {e}"
+
+    ok, err = _verify_qe_report(quote, pck_certs[0])
+    if not ok:
+        return f"QE report: {err}"
+
+    ok, err = _verify_quote_signature(quote)
+    if not ok:
+        return f"Quote signature: {err}"
+    return None
+
+
+def _verify_qe_report(quote, pck_leaf: x509.Certificate) -> tuple[bool, Optional[str]]:
+    """Authenticate the QE report and its binding to the attestation key."""
+    report = quote.qe_report
+    if len(report) != _QE_REPORT_SIZE or len(quote.qe_report_signature) != 64:
+        return False, "Malformed QE report or signature"
+
+    # The PCK (rooted in Intel's CA) must have signed the QE report.
+    pck_key = pck_leaf.public_key()
+    if not isinstance(pck_key, ec.EllipticCurvePublicKey) or pck_key.curve.name != "secp256r1":
+        return False, "PCK certificate does not carry a P-256 key"
+    try:
+        sig = quote.qe_report_signature
+        der = utils.encode_dss_signature(
+            int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
+        )
+        pck_key.verify(der, report, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        return False, "QE report signature is not valid under the PCK"
+
+    # QE report_data = SHA256(attestation key || QE auth data) || 32 zero bytes
+    qe_report_data = report[_QE_REPORT_DATA_OFF:]
+    expected = hashlib.sha256(quote.attest_pub_key + quote.qe_auth_data).digest()
+    if qe_report_data != expected + bytes(32):
+        return False, "Attestation key is not bound to the QE report"
+
+    # The report must come from Intel's TDX Quoting Enclave, not an arbitrary
+    # enclave on a genuine platform.
+    attributes = report[_QE_ATTRIBUTES_OFF : _QE_ATTRIBUTES_OFF + 16]
+    if attributes[0] & 0x02:
+        return False, "QE is a debug enclave"
+    mrsigner = report[_QE_MRSIGNER_OFF : _QE_MRSIGNER_OFF + 32]
+    if mrsigner != _INTEL_TDX_QE_MRSIGNER:
+        return False, "QE MRSIGNER is not Intel's Quoting Enclave signer"
+    isv_prod_id = int.from_bytes(report[_QE_ISVPRODID_OFF : _QE_ISVPRODID_OFF + 2], "little")
+    if isv_prod_id != _TDX_QE_ISVPRODID:
+        return False, f"Unexpected QE ISVPRODID {isv_prod_id}"
+    return True, None
 
 
 def _parse_pck_certs(cert_chain: list[bytes]) -> list[x509.Certificate]:
@@ -131,74 +210,11 @@ def _parse_pck_certs(cert_chain: list[bytes]) -> list[x509.Certificate]:
     return certs
 
 
-def _verify_cert_chain(certs: list[x509.Certificate]) -> tuple[bool, Optional[str]]:
-    """Verify the PCK certificate chain against the Intel Root CA.
-
-    Chain order: [PCK leaf, SGX Platform CA, Intel Root CA]
-    """
-    # Load Intel Root CA (optional — we fall back to self-signed trust if absent/mismatched)
-    intel_root = None
-    if _INTEL_ROOT_CA_PATH.exists():
-        try:
-            intel_root_pem = _INTEL_ROOT_CA_PATH.read_bytes()
-            intel_root = x509.load_pem_x509_certificate(intel_root_pem)
-        except Exception as e:
-            logger.warning("Failed to load Intel Root CA: %s", e)
-
-    # Verify each link in the chain
-    chain_to_verify = list(certs)
-
-    for i in range(len(chain_to_verify) - 1):
-        child = chain_to_verify[i]
-        parent = chain_to_verify[i + 1]
-        try:
-            parent.public_key().verify(
-                child.signature,
-                child.tbs_certificate_bytes,
-                ec.ECDSA(child.signature_hash_algorithm),
-            )
-        except (InvalidSignature, Exception) as e:
-            return False, f"Cert {i} not signed by cert {i+1}: {e}"
-
-    # Verify the last cert in chain is signed by (or is) the Intel Root CA
-    last_cert = chain_to_verify[-1]
-
-    # First try: verify against our stored Intel Root CA
-    if intel_root is not None:
-        try:
-            intel_root.public_key().verify(
-                last_cert.signature,
-                last_cert.tbs_certificate_bytes,
-                ec.ECDSA(last_cert.signature_hash_algorithm),
-            )
-            return True, None
-        except Exception:
-            pass  # stored root doesn't match — fall through to self-signed check
-
-    # Second: accept a self-signed root if it has "Intel" in the subject
-    # (handles rotated/updated Intel Root CA certs not yet in our bundle)
-    last_cert_subject = last_cert.subject.rfc4514_string()
-    if last_cert.subject == last_cert.issuer and "Intel" in last_cert_subject:
-        try:
-            last_cert.public_key().verify(
-                last_cert.signature,
-                last_cert.tbs_certificate_bytes,
-                ec.ECDSA(last_cert.signature_hash_algorithm),
-            )
-            return True, None  # valid self-signed Intel root
-        except InvalidSignature:
-            return False, "Chain root self-signature is invalid"
-        except Exception as e:
-            return False, f"Root CA verification error: {e}"
-
-    return False, "Chain root not signed by Intel Root CA"
-
-
 def _verify_quote_signature(quote) -> tuple[bool, Optional[str]]:
     """Verify the ECDSA-P256 signature over the quote header + TD body.
 
-    The signature is computed by the Quoting Enclave using an attestation key.
-    The attestation public key is embedded in the quote.
+    The signature is made with the attestation key, which is only meaningful
+    once ``_verify_qe_report`` has bound that key to Intel's PCK chain.
     """
     try:
         # The signed data is header (48 bytes) + TD body (584 bytes)
@@ -209,12 +225,9 @@ def _verify_quote_signature(quote) -> tuple[bool, Optional[str]]:
         if len(pub_key_bytes) != 64:
             return False, f"Invalid attestation public key length: {len(pub_key_bytes)}"
 
-        x_bytes = pub_key_bytes[:32]
-        y_bytes = pub_key_bytes[32:]
-
         pub_key = ec.EllipticCurvePublicNumbers(
-            x=int.from_bytes(x_bytes, "big"),
-            y=int.from_bytes(y_bytes, "big"),
+            x=int.from_bytes(pub_key_bytes[:32], "big"),
+            y=int.from_bytes(pub_key_bytes[32:], "big"),
             curve=ec.SECP256R1(),
         ).public_key()
 
@@ -223,10 +236,9 @@ def _verify_quote_signature(quote) -> tuple[bool, Optional[str]]:
         if len(sig_bytes) != 64:
             return False, f"Invalid signature length: {len(sig_bytes)}"
 
-        r = int.from_bytes(sig_bytes[:32], "big")
-        s = int.from_bytes(sig_bytes[32:], "big")
-        der_sig = utils.encode_dss_signature(r, s)
-
+        der_sig = utils.encode_dss_signature(
+            int.from_bytes(sig_bytes[:32], "big"), int.from_bytes(sig_bytes[32:], "big")
+        )
         pub_key.verify(der_sig, signed_data, ec.ECDSA(hashes.SHA256()))
         return True, None
 
@@ -236,31 +248,47 @@ def _verify_quote_signature(quote) -> tuple[bool, Optional[str]]:
         return False, str(e)
 
 
-def _extract_ppid(cert: x509.Certificate) -> str:
-    """Extract Platform Provisioning ID from PCK certificate SGX extension.
-
-    PPID is stored in OID 1.2.840.113741.1.13.1.1 as a 16-byte OCTET STRING.
-    """
-    from cryptography.x509.oid import ObjectIdentifier
+def _ppid(pck: x509.Certificate) -> str:
+    """Platform Provisioning ID from the PCK SGX extension, or "" if unavailable."""
     try:
-        oid = ObjectIdentifier("1.2.840.113741.1.13.1.1")
-        ext = cert.extensions.get_extension_for_oid(oid)
-        raw = ext.value.value  # DER-encoded OCTET STRING
-        # Strip ASN.1 OCTET STRING tag (0x04) and length byte
-        if len(raw) >= 2 and raw[0] == 0x04:
-            length = raw[1]
-            return raw[2:2 + length].hex()
-        return raw.hex()
-    except Exception:
+        return collateral.parse_pck_sgx_extension(pck)["ppid"]
+    except collateral.CollateralError:
         return ""
 
 
-def _check_tcb_status(pck_cert: x509.Certificate, tee_tcb_svn: str) -> str:
-    """Fetch and check TCB status from Intel PCS API."""
-    try:
-        fmspc = extract_fmspc(pck_cert)
-        tcb_info, _ = fetch_tcb_info(fmspc)
-        return get_tcb_status(tcb_info, tee_tcb_svn)
-    except Exception as e:
-        logger.warning("TCB status check failed: %s", e)
-        return f"Unknown (error: {e})"
+def _check_collateral(
+    quote, pck_certs: list[x509.Certificate], at: Optional[datetime] = None
+) -> str:
+    """Fetch and verify Intel collateral; return the converged TCB status.
+
+    Checks, in order: CRLs for the PCK and its CA, the signed TCB info
+    (platform + TDX module levels) and the signed QE identity. Raises on any
+    failure.
+    """
+    roots = load_pinned_roots(_INTEL_ROOT_CA_FILE)
+    leaf = pck_certs[0]
+
+    # Revocation: each cert in the chain below the root against its issuer's CRL.
+    for cert, issuer in zip(pck_certs[:-1], pck_certs[1:]):
+        urls = collateral.crl_urls(cert)
+        if not urls:
+            raise collateral.CollateralError(f"No CRL distribution point in {cert.subject.rfc4514_string()}")
+        collateral.check_not_revoked(cert, issuer, pcs.fetch_crl(urls[0]), at)
+
+    pck_fields = collateral.parse_pck_sgx_extension(leaf)
+
+    raw, chain = pcs.fetch_tcb_info(pck_fields["fmspc"])
+    tcb_info = collateral.verify_signed_collateral(raw, "tcbInfo", chain, roots, at)
+    status = collateral.evaluate_tcb(
+        tcb_info,
+        pck_fields,
+        bytes.fromhex(quote.tee_tcb_svn),
+        bytes.fromhex(quote.mrsignerseam),
+        bytes.fromhex(quote.seam_attributes),
+        at,
+    )
+
+    raw, chain = pcs.fetch_qe_identity()
+    identity = collateral.verify_signed_collateral(raw, "enclaveIdentity", chain, roots, at)
+    qe_status = collateral.evaluate_qe_identity(identity, quote.qe_report, at)
+    return collateral._worse(status, qe_status)

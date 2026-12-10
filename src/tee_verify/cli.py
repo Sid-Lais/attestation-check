@@ -9,6 +9,7 @@ import click
 
 from tee_verify import __version__
 from tee_verify.formats.ollm import from_file as load_ollm_receipt
+from tee_verify.models import VerificationPolicy
 from tee_verify.verifier import verify_composite, verify_from_receipt
 
 _BANNER = f"""\
@@ -43,11 +44,18 @@ else:
 @click.option("--ollm-json", type=click.Path(exists=True), help="Path to OLLM explorer JSON file")
 @click.option("--request-body", type=click.Path(exists=True), help="Path to request body file (for model identity verification)")
 @click.option("--response-body", type=click.Path(exists=True), help="Path to response body file (for model identity verification)")
+@click.option("--tls-cert-fingerprint", default="", help="Hex SHA-256 of the serving TLS certificate SPKI (for providers binding it into REPORTDATA)")
+@click.option("--expected-nonce", default="", help="Hex nonce the quote and every GPU must carry (freshness)")
+@click.option("--expected-mrtd", default="", help="Hex MRTD the TD must have")
+@click.option("--expected-mrconfigid", default="", help="Hex MRCONFIGID the TD must have")
+@click.option("--expected-rtmr", multiple=True, metavar="INDEX=HEX", help="Expected RTMR value (repeatable), e.g. 3=ab12...")
+@click.option("--allow-debug", is_flag=True, help="Accept a TD launched in debug mode")
+@click.option("--allow-no-gpu", is_flag=True, help="Do not require GPU evidence in a receipt")
 @click.option("--output", type=click.Choice(["text", "json"]), default="text", help="Output format")
-@click.option("--offline", is_flag=True, help="Skip online checks (Intel PCS, NVIDIA OCSP)")
+@click.option("--offline", is_flag=True, help="Skip online checks (Intel PCS/CRL, NVIDIA OCSP/RIM)")
 @click.option("--verbose", is_flag=True, help="Show detailed output")
 @click.version_option(version=__version__)
-def verify(input_path, tdx_quote, nvidia_cert, nvidia_evidence, ollm_json, request_body, response_body, output, offline, verbose):
+def verify(input_path, tdx_quote, nvidia_cert, nvidia_evidence, ollm_json, request_body, response_body, tls_cert_fingerprint, expected_nonce, expected_mrtd, expected_mrconfigid, expected_rtmr, allow_debug, allow_no_gpu, output, offline, verbose):
     """Independently verify TEE attestation receipts. No trust required.
 
     \b
@@ -57,13 +65,24 @@ def verify(input_path, tdx_quote, nvidia_cert, nvidia_evidence, ollm_json, reque
       tee-verify --tdx-quote quote.hex --nvidia-cert cert.b64 --nvidia-evidence ev.b64
       tee-verify --ollm-json receipt.json --offline
     """
+    try:
+        rtmrs = {int(i): v for i, v in (item.split("=", 1) for item in expected_rtmr)}
+    except ValueError:
+        raise click.UsageError("--expected-rtmr must look like INDEX=HEX") from None
+    policy = VerificationPolicy(
+        expected_nonce=expected_nonce, expected_mrtd=expected_mrtd,
+        expected_mrconfigid=expected_mrconfigid, expected_rtmr=rtmrs, allow_debug=allow_debug,
+    )
+
     # Resolve input
     ollm_path = ollm_json or input_path
 
     if ollm_path:
-        result = _verify_ollm(ollm_path, offline, request_body, response_body)
+        result = _verify_ollm(
+            ollm_path, offline, request_body, response_body, tls_cert_fingerprint, policy, not allow_no_gpu
+        )
     elif tdx_quote:
-        result = _verify_components(tdx_quote, nvidia_cert, nvidia_evidence, offline)
+        result = _verify_components(tdx_quote, nvidia_cert, nvidia_evidence, offline, policy)
     else:
         click.echo("Error: provide --ollm-json, --tdx-quote, or a file path.", err=True)
         click.echo("Run 'tee-verify --help' for usage.", err=True)
@@ -79,15 +98,19 @@ def verify(input_path, tdx_quote, nvidia_cert, nvidia_evidence, ollm_json, reque
     sys.exit(0 if result.overall_status in ("VERIFIED", "TCB_OUT_OF_DATE") else 1)
 
 
-def _verify_ollm(path, offline, request_body_path=None, response_body_path=None):
+def _verify_ollm(path, offline, request_body_path=None, response_body_path=None,
+                 tls_cert_fingerprint="", policy=None, require_gpu=True):
     """Verify from an OLLM receipt JSON file."""
     receipt = load_ollm_receipt(path)
     request_body = Path(request_body_path).read_text(encoding="utf-8") if request_body_path else ""
     response_body = Path(response_body_path).read_text(encoding="utf-8") if response_body_path else ""
-    return verify_from_receipt(receipt, offline=offline, request_body=request_body, response_body=response_body)
+    return verify_from_receipt(
+        receipt, offline=offline, request_body=request_body, response_body=response_body,
+        tls_cert_fingerprint=tls_cert_fingerprint, policy=policy, require_gpu=require_gpu,
+    )
 
 
-def _verify_components(tdx_quote_path, nvidia_cert_path, nvidia_evidence_path, offline):
+def _verify_components(tdx_quote_path, nvidia_cert_path, nvidia_evidence_path, offline, policy=None):
     """Verify from individual component files."""
     tdx_hex = Path(tdx_quote_path).read_text().strip()
 
@@ -104,6 +127,7 @@ def _verify_components(tdx_quote_path, nvidia_cert_path, nvidia_evidence_path, o
         nvidia_certs=nvidia_certs,
         nvidia_evidences=nvidia_evidences,
         offline=offline,
+        policy=policy,
     )
 
 
@@ -138,7 +162,8 @@ def _print_text_result(result, verbose, offline):
                 click.echo(f"    User Data                   {tdx.user_data}")
         click.echo(f"    Report Data                 {tdx.report_data[:64]}...")
         click.echo(f"    Nonce (report_data[32:64])  {tdx.nonce[:32]}...")
-        click.echo("    Platform                    Genuine Intel TDX")
+        if tdx.status != "FAILED":
+            click.echo("    Platform                    Genuine Intel TDX")
         if tdx.error:
             click.echo(f"    Error                       {tdx.error}")
         click.echo()
@@ -228,28 +253,23 @@ def _print_text_result(result, verbose, offline):
     # Model identity section (Phase 3)
     if result.model_identity:
         model = result.model_identity
-        status_icon = _CHECK if model.status == "VERIFIED" else _CROSS if model.status == "FAILED" else _WARN
+        status_icon = _CHECK if model.status == "VERIFIED" else _CROSS
         click.echo(f"  MODEL IDENTITY                {status_icon} {model.status}")
         if model.status == "VERIFIED":
-            click.echo(f"    Signer verified             {model.declared_address}")
+            click.echo(f"    Signer verified             {model.signer_address}")
+            click.echo(f"    Signer bound to TDX         {model.binding_scheme}")
             click.echo(f"    Signing format              {model.detected_format}")
-            if model.formats_tried:
-                click.echo(f"    Formats tried               {model.formats_tried}")
-        elif model.status == "SKIPPED":
-            if model.formats_tried:
-                click.echo(f"    Formats tried               {model.formats_tried}")
-                click.echo(f"    {_WARN}  None of {model.formats_tried} formats matched the declared signer")
-                if model.error and "--request-body" in model.error:
-                    click.echo("         Run with --request-body and --response-body to enable request+response formats")
-            else:
-                click.echo(f"    {_WARN}  No signature data in attestation")
-        elif model.status == "FAILED":
-            click.echo(f"    Recovered signer            {model.signer_address}")
-            click.echo(f"    Declared signer             {model.declared_address}")
-            if model.detected_format:
-                click.echo(f"    Signing format              {model.detected_format}")
+        else:
+            if model.signer_address:
+                click.echo(f"    Recovered signer            {model.signer_address}")
+            if model.declared_address:
+                click.echo(f"    Declared signer             {model.declared_address}")
             if model.error:
                 click.echo(f"    Error                       {model.error}")
+        click.echo()
+
+    for error in result.errors:
+        click.echo(f"  {_CROSS}  {error}")
         click.echo()
 
     if offline:

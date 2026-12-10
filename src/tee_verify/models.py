@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 @dataclass
@@ -34,6 +34,9 @@ class TDXQuote:
     user_data: str  # 20-byte header field at offset 28
     signature: bytes
     attest_pub_key: bytes
+    qe_report: bytes  # 384-byte SGX report of the Quoting Enclave
+    qe_report_signature: bytes  # 64-byte ECDSA-P256 (r||s) by the PCK
+    qe_auth_data: bytes
     pck_cert_chain: List[bytes]
     raw_header: bytes
     raw_td_body: bytes
@@ -99,13 +102,31 @@ class NvidiaEvidence:
 class ModelIdentityVerificationResult:
     """Result of model identity verification (Phase 3)."""
 
-    status: str  # "VERIFIED" | "FAILED" | "SKIPPED"
+    status: str  # "VERIFIED" | "FAILED" | "SKIPPED" (SKIPPED: no signature supplied)
     signer_address: str = ""  # Recovered Ethereum address
-    declared_address: str = ""  # From message_signer field
-    addresses_match: bool = False
+    declared_address: str = ""  # From message_signer field (untrusted)
+    addresses_match: bool = False  # Recovered signer == declared signer
+    signer_bound_to_report: bool = False  # Signer bound to authenticated TDX REPORTDATA
+    binding_scheme: str = ""  # Which REPORTDATA contract matched
     detected_format: str = ""  # Which signing format matched
     formats_tried: int = 0  # How many formats were attempted
     error: Optional[str] = None
+
+
+@dataclass
+class VerificationPolicy:
+    """What the relying party expects, beyond "this is genuine hardware".
+
+    Genuine hardware evidence alone says nothing about *which* workload or
+    *which session* it describes: anyone with their own TDX host and GPU can
+    produce valid evidence. Pin what you expect; every set field must match.
+    """
+
+    expected_nonce: str = ""  # hex; REPORTDATA[32:64] and every GPU nonce
+    expected_mrtd: str = ""  # hex, 48 bytes
+    expected_mrconfigid: str = ""  # hex, 48 bytes
+    expected_rtmr: Dict[int, str] = field(default_factory=dict)  # index 0-3 -> hex, 48 bytes
+    allow_debug: bool = False  # accept a TD launched in debug mode
 
 
 @dataclass
@@ -117,6 +138,7 @@ class CompositeVerificationResult:
     nvidia_gpus: List[NvidiaGPUVerificationResult] = field(default_factory=list)
     nonce_binding_valid: bool = False
     model_identity: Optional[ModelIdentityVerificationResult] = None
+    errors: List[str] = field(default_factory=list)
     verified_at: str = ""
 
     def __post_init__(self):
@@ -145,6 +167,7 @@ class OLLMReceipt:
     ecdsa_signature: str = ""
     message_signer: str = ""
     model_signing_address: str = ""
+    tls_cert_fingerprint: str = ""  # SHA-256 of the TLS SPKI, when the signer binding includes it
     request_hash: str = ""   # sha256 hex of the request body (from receipt, Phase 3)
     response_hash: str = ""  # sha256 hex of the response body (from receipt, Phase 3)
     signed_model: str = ""   # model name included in the signed message (3-part format)

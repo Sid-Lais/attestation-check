@@ -102,6 +102,9 @@ def from_dict(data: Dict[str, Any]) -> OLLMReceipt:
         )
         receipt.request_hash = sig_data.get("request_hash", "")
         receipt.response_hash = sig_data.get("response_hash", "")
+    receipt.tls_cert_fingerprint = attestation.get(
+        "tls_cert_fingerprint", data.get("tls_cert_fingerprint", "")
+    )
 
     return receipt
 
@@ -174,6 +177,8 @@ def _parse_explorer_format(data: Dict[str, Any]) -> OLLMReceipt:
         receipt.response_hash = raw_resp_hash
         # Derive model from the message-level field
         receipt.signed_model = msg.get("model", "")
+
+    receipt.tls_cert_fingerprint = msg.get("tls_cert_fingerprint", "")
 
     # Fallback signer from old format
     if not receipt.message_signer:

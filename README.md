@@ -45,10 +45,24 @@ tee-verify --ollm-json receipt.json --verbose
 
 ## What It Verifies
 
-- **Intel TDX:** Parses the TDX DCAP Quote v4, verifies the ECDSA-P256 signature, validates the PCK certificate chain against Intel's Root CA, and checks TCB status via Intel's Provisioning Certification Service.
-- **NVIDIA GPU Attestation:** Validates the GPU certificate chain (device to NVIDIA Root CA), checks revocation via OCSP, verifies the SPDM evidence signature using the device certificate, and validates all firmware measurements against NVIDIA's signed Reference Integrity Manifests, both driver firmware (22 measurements) and GPU BIOS firmware (10-11 measurements).
+- **Intel TDX:** Parses the TDX DCAP Quote v4 and verifies the full DCAP binding: the PCK certificate chain against the pinned Intel SGX Root CA, the PCK signature over the Quoting Enclave (QE) report, the QE's identity (Intel's TDX QE signer), the QE report's commitment to the attestation key, and the attestation key's signature over the TD report. A quote that is merely self-consistent is rejected, as is a TD launched in debug mode (unless `--allow-debug`). Online, it also checks the PCK/CA CRLs, an Intel-signed TCB Info (platform SVNs, TEE TCB SVN and TDX module identity) and an Intel-signed QE Identity, and reports the converged TCB status.
+- **NVIDIA GPU Attestation:** Validates the GPU certificate chain to a pinned NVIDIA Device Identity root (subject names are never trusted), requires a valid SPDM evidence signature (covering the request nonce and measurements) and at least one measurement, and, online, checks authenticated OCSP responses for the CA chain and validates all firmware measurements against NVIDIA's Reference Integrity Manifests (XML signature verified against NVIDIA's pinned CoRIM root), both driver firmware (22 measurements) and GPU BIOS firmware (10-11 measurements).
 - **Session Binding:** Cross-checks the attestation nonce between the TDX quote and every GPU evidence blob, proving they belong to the same TEE session.
-- **Model Identity:** Verifies the ECDSA signature over `EIP-191(model:sha256(request):sha256(response))`, confirming that the declared model signing authority processed this exact request and response. Reads `request_hash` and `response_hash` directly from the receipt. Also supports manual `--request-body` / `--response-body` flags and auto-probes other known signing formats.
+- **Model Identity:** Verifies the ECDSA signature over `EIP-191(model:sha256(request):sha256(response))` and requires the recovered signer to be bound to the authenticated TDX `REPORTDATA` (`address` zero-padded, or `SHA256(address || tls_cert_fingerprint)`). A signature by a key the quote does not commit to is rejected, however well-formed. Reads `request_hash` and `response_hash` from the receipt; `--request-body` / `--response-body` recompute them from the real bodies. Providers that bind the TLS certificate need `--tls-cert-fingerprint` (or `tls_cert_fingerprint` in the receipt).
+
+Verification fails closed: any output claim in the receipt that does not verify, a receipt missing TDX or GPU evidence (`--allow-no-gpu` to relax), an unpaired GPU certificate/evidence list, or any failed mandatory check makes the composite result `FAILED`. In online mode, inability to obtain or authenticate Intel collateral, OCSP or RIM data is a failure, not a skipped check. `--offline` skips those online checks and so proves provenance only.
+
+### What hardware evidence does *not* prove
+
+Valid evidence only shows that *some* genuine TDX guest and GPU produced it. Anyone with their own TDX host and H100 can produce valid evidence, and valid old evidence stays valid forever. Pin what you expect:
+
+```bash
+tee-verify --ollm-json receipt.json \
+  --expected-nonce <the nonce you sent> \
+  --expected-mrtd <hex> --expected-mrconfigid <hex> --expected-rtmr 3=<hex>
+```
+
+Without `--expected-nonce` a replayed receipt verifies, and without measurement pins the workload identity is unchecked. Out of scope: Ed25519 and NEAR "ephemeral" key-mode signer bindings (these fail closed), and TDX 1.5 `TEE_TCB_SVN2` evaluation.
 
 ## How It Works
 
@@ -140,7 +154,7 @@ print(result.tdx.mrtd)              # TD measurement hash
 print(result.tdx.nonce)             # Session nonce
 print(result.nonce_binding_valid)   # True
 print(len(result.nvidia_gpus))      # 8
-print(result.model_identity.status) # "VERIFIED"
+print(result.model_identity.status) # "VERIFIED" only if the signer is bound to REPORTDATA
 
 # Get structured output
 print(result.to_json())
@@ -166,8 +180,16 @@ Options:
   --ollm-json PATH             Path to OLLM attestation receipt JSON file
   --request-body PATH          Path to request body file (model identity verification)
   --response-body PATH         Path to response body file (model identity verification)
+  --tls-cert-fingerprint HEX   SHA-256 of the serving TLS certificate SPKI, for
+                               providers that bind it into REPORTDATA
+  --expected-nonce HEX         Nonce the quote and every GPU must carry (freshness)
+  --expected-mrtd HEX          MRTD the TD must have
+  --expected-mrconfigid HEX    MRCONFIGID the TD must have
+  --expected-rtmr INDEX=HEX    Expected RTMR value (repeatable)
+  --allow-debug                Accept a TD launched in debug mode
+  --allow-no-gpu               Do not require GPU evidence in a receipt
   --output [text|json]         Output format (default: text)
-  --offline                    Skip online checks (Intel PCS, NVIDIA OCSP)
+  --offline                    Skip online checks (Intel PCS/CRL, NVIDIA OCSP/RIM)
   --verbose                    Show detailed output
   --version                    Show version
   --help                       Show this message and exit

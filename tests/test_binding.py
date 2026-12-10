@@ -78,3 +78,10 @@ def test_single_gpu():
     valid, msg = verify_nonce_binding(tdx, gpus)
     assert valid is True
     assert "n=1" in msg
+
+
+def test_all_zero_nonce_never_binds():
+    """A zero REPORTDATA nonce carries no session freshness, so it cannot bind anything."""
+    zero = "0" * 64
+    ok, detail = verify_nonce_binding(_make_tdx(zero), [_make_gpu(0, zero)])
+    assert ok is False and "zero" in detail

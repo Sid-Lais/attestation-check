@@ -90,7 +90,7 @@ def parse_evidence(evidence_data: str | bytes) -> NvidiaEvidence:
            [1]   Code          (0xE0 = GET_MEASUREMENTS)
            [2]   Param1        (0x01 = signature requested)
            [3]   Param2        (0xFF = all measurements)
-           [4:36] Nonce        (32 bytes, same nonce as in the response)
+           [4:36] Nonce        (32 bytes, requester freshness nonce; signed)
            [36]  SlotID        (1 byte)
       2. MEASUREMENTS response (remainder):
            [0]   SPDM version  (0x11)
@@ -100,7 +100,7 @@ def parse_evidence(evidence_data: str | bytes) -> NvidiaEvidence:
            [4]   NumberOfBlocks (1 byte)
            [5:8]  MeasurementRecordLength (3 bytes LE)
            [8:8+MRL] MeasurementRecord
-           [+32] Nonce (32 bytes — same as in request)
+           [+32] Nonce (32 bytes — responder-chosen, not used for binding)
            [+2]  OpaqueDataLength (2 bytes LE)
            [+N]  OpaqueData
            [-96] Signature (96 bytes ECDSA-P384)
@@ -125,110 +125,77 @@ def parse_evidence(evidence_data: str | bytes) -> NvidiaEvidence:
     if len(raw) < 4:
         raise ValueError(f"Evidence data too short: {len(raw)} bytes")
 
-    # Detect concatenated GET_MEASUREMENTS request + MEASUREMENTS response format
+    # The blob must start with the GET_MEASUREMENTS request: it carries the
+    # requester's freshness nonce, which the device signature covers.
     if (
-        len(raw) > _GET_MEASUREMENTS_REQ_SIZE + 8
-        and raw[1] == _SPDM_GET_MEASUREMENTS_CODE
+        len(raw) <= _GET_MEASUREMENTS_REQ_SIZE + 8 + _ECDSA_P384_SIG_SIZE
+        or raw[1] != _SPDM_GET_MEASUREMENTS_CODE
     ):
-        return _parse_request_response_blob(raw)
-
-    # Legacy: pure MEASUREMENTS response blob (no request prefix)
-    return _parse_response_only_blob(raw)
+        raise ValueError(
+            "Evidence must contain the signed GET_MEASUREMENTS request followed by the "
+            "MEASUREMENTS response"
+        )
+    return _parse_request_response_blob(raw)
 
 
 def _parse_request_response_blob(raw: bytes) -> NvidiaEvidence:
-    """Parse evidence that starts with a GET_MEASUREMENTS request prefix."""
-    # Nonce is embedded in the request at offset 4
-    nonce_bytes = raw[4 : 4 + _SPDM_NONCE_SIZE]
-    nonce = nonce_bytes.hex()
+    """Parse GET_MEASUREMENTS request || MEASUREMENTS response || signature.
+
+    The device signs request || response, so the requester nonce in the
+    request (the freshness nonce used for cross-device binding) is covered by
+    the signature, as are the measurements. The nonce echoed inside the
+    response is a responder-chosen value and is not used for binding.
+    """
+    request_nonce = raw[4 : 4 + _SPDM_NONCE_SIZE]
 
     # Signature is always the last 96 bytes of the full blob
     signature = raw[-_ECDSA_P384_SIG_SIZE:]
     raw_signed_data = raw[:-_ECDSA_P384_SIG_SIZE]
 
     # MEASUREMENTS response starts after the request prefix
-    resp = raw[_GET_MEASUREMENTS_REQ_SIZE:]
-
-    records = []
-    opaque_fields: dict = {}
-
-    if len(resp) >= 8 and resp[1] == _SPDM_MEASUREMENTS_CODE:
-        # resp[4]   = NumberOfBlocks
-        # resp[5:8] = MeasurementRecordLength (3 bytes LE)
-        num_blocks = resp[4]
-        mrl = int.from_bytes(resp[5:8], "little")
-        rec_start = 8
-        rec_end = rec_start + mrl
-        if rec_end + _SPDM_NONCE_SIZE + 2 <= len(resp):
-            records = _parse_measurement_records(resp[rec_start:rec_end], num_blocks)
-            logger.debug("Parsed %d/%d measurement records", len(records), num_blocks)
-
-            # OpaqueData: 2 bytes LE length at rec_end + nonce_size, then value
-            opaque_offset = rec_end + _SPDM_NONCE_SIZE
-            opaque_len = int.from_bytes(resp[opaque_offset:opaque_offset + 2], "little")
-            opaque_data = resp[opaque_offset + 2 : opaque_offset + 2 + opaque_len]
-            opaque_fields = _parse_opaque_fields(opaque_data)
+    resp = raw_signed_data[_GET_MEASUREMENTS_REQ_SIZE:]
+    records, _responder_nonce, opaque_fields = _parse_measurements_response(resp)
 
     return NvidiaEvidence(
         records=records,
-        nonce=nonce,
+        nonce=request_nonce.hex(),
         signature=signature,
         raw_signed_data=raw_signed_data,
         opaque_fields=opaque_fields,
     )
 
 
-def _parse_response_only_blob(raw: bytes) -> NvidiaEvidence:
-    """Parse a standalone MEASUREMENTS response blob (no request prefix)."""
-    signature = b""
-    nonce = ""
-    raw_signed_data = b""
-    records = []
+def _parse_measurements_response(resp: bytes) -> tuple[list, bytes, dict]:
+    """Strictly parse a signature-less SPDM MEASUREMENTS response.
 
-    if len(raw) > _ECDSA_P384_SIG_SIZE + _SPDM_NONCE_SIZE + 10:
-        signature = raw[-_ECDSA_P384_SIG_SIZE:]
-        raw_signed_data = raw[:-_ECDSA_P384_SIG_SIZE]
-
-        if len(raw) >= 8 and raw[1] == _SPDM_MEASUREMENTS_CODE:
-            num_blocks = raw[4]
-            mrl = int.from_bytes(raw[5:8], "little")
-            rec_start = 8
-            rec_end = rec_start + mrl
-            if rec_end <= len(raw):
-                records = _parse_measurement_records(raw[rec_start:rec_end], num_blocks)
-
-        # Nonce is at offset 4 in the header (fallback)
-        nonce_bytes = raw[4 : 4 + _SPDM_NONCE_SIZE]
-        nonce = nonce_bytes.hex()
-    else:
-        nonce = _extract_nonce_from_header(raw)
-        raw_signed_data = raw
-
-    return NvidiaEvidence(
-        records=records,
-        nonce=nonce,
-        signature=signature,
-        raw_signed_data=raw_signed_data,
-    )
-
-
-def _extract_nonce_from_header(raw: bytes) -> str:
-    """Extract the nonce from an SPDM evidence header.
-
-    The nonce appears after a short header. We try multiple known offsets.
+    Returns (records, responder_nonce, opaque_fields). Every length field must
+    be consistent with the buffer.
     """
-    # Common header layouts: nonce at byte 4 (version + code + param1 + param2)
-    for offset in [4, 3, 2]:
-        if offset + _SPDM_NONCE_SIZE <= len(raw):
-            candidate = raw[offset : offset + _SPDM_NONCE_SIZE]
-            # Check if it looks like a valid nonce (not all zeros)
-            if candidate != b"\x00" * _SPDM_NONCE_SIZE:
-                return candidate.hex()
+    if len(resp) < 8 or resp[1] != _SPDM_MEASUREMENTS_CODE:
+        raise ValueError("Evidence does not contain an SPDM MEASUREMENTS response")
 
-    # Fallback: last 32 bytes
-    if len(raw) >= _SPDM_NONCE_SIZE:
-        return raw[-_SPDM_NONCE_SIZE:].hex()
-    return raw.hex()
+    num_blocks = resp[4]
+    mrl = int.from_bytes(resp[5:8], "little")
+    rec_start = 8
+    rec_end = rec_start + mrl
+    opaque_len_off = rec_end + _SPDM_NONCE_SIZE
+    if opaque_len_off + 2 > len(resp):
+        raise ValueError("MEASUREMENTS response truncated")
+
+    records = _parse_measurement_records(resp[rec_start:rec_end], num_blocks)
+    if len(records) != num_blocks:
+        raise ValueError(
+            f"Malformed measurement record: parsed {len(records)} of {num_blocks} blocks"
+        )
+    logger.debug("Parsed %d/%d measurement records", len(records), num_blocks)
+
+    nonce = resp[rec_end:opaque_len_off]
+    opaque_len = int.from_bytes(resp[opaque_len_off : opaque_len_off + 2], "little")
+    opaque_end = opaque_len_off + 2 + opaque_len
+    if opaque_end != len(resp):
+        raise ValueError("MEASUREMENTS response has inconsistent OpaqueData length")
+    opaque_fields = _parse_opaque_fields(resp[opaque_len_off + 2 : opaque_end])
+    return records, nonce, opaque_fields
 
 
 def _parse_opaque_fields(opaque: bytes) -> dict:

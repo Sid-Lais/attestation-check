@@ -1,15 +1,23 @@
 """Model identity verification (Phase 3).
 
-Verifies that the attestation was signed by the declared model signing authority.
-Probes all known Ethereum signing formats to self-discover which was used,
-including the Phala-style sha256(request):sha256(response) pattern.
+Verifies that a response was signed by the signing key that the *hardware*
+attested to. Two things must both hold:
+
+1. The signature covers the claimed request and response (EIP-191 recovery).
+2. The recovered signer address is bound to the authenticated TDX REPORTDATA.
+
+Step 2 is what makes the signature mean anything: the receipt's own
+``message_signer`` is untrusted, and anyone can sign any claim with a key of
+their own. Only a signer committed to in the verified quote's REPORTDATA is
+the attested model identity.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Optional
+import re
+from typing import List, Optional, Tuple
 
 from eth_account import Account
 from eth_account.messages import encode_defunct
@@ -18,37 +26,44 @@ from tee_verify.models import ModelIdentityVerificationResult
 
 logger = logging.getLogger(__name__)
 
+_ADDRESS_RE = re.compile(r"^0x[0-9a-f]{40}$")
+_SIGNATURE_RE = re.compile(r"^0x[0-9a-f]{130}$")
+_HEX_RE = re.compile(r"^(?:[0-9a-f]{2})+$")
+
+BINDING_PADDED_ADDRESS = "REPORTDATA[0:32] = address zero-padded"
+BINDING_TLS_HASH = "REPORTDATA[0:32] = SHA256(address || tls_cert_fingerprint)"
+
 
 def verify_model_identity(
-    tdx_quote_hex: str,
+    report_data: str,
     ecdsa_signature: str,
     message_signer: str,
-    model_signing_address: str,
-    nonce: str = "",
     request_body: str = "",
     response_body: str = "",
     message_text: str = "",
+    signed_model: str = "",
+    tls_cert_fingerprint: str = "",
 ) -> ModelIdentityVerificationResult:
-    """Verify model identity through signature validation.
-
-    Probes all known Ethereum/EIP-191 signing formats including the
-    Phala-style sha256(request):sha256(response) pattern.
+    """Verify the model output signature and its binding to the TDX report.
 
     Args:
-        tdx_quote_hex: Hex string of the TDX quote.
-        ecdsa_signature: Hex string of the ECDSA signature (0x-prefixed).
-        message_signer: Declared signer Ethereum address (0x-prefixed).
-        model_signing_address: Model identity hash from TDX report_data[0:32].
-        nonce: Session nonce from TDX report_data[32:64].
-        request_body: Raw request body text (enables request/response formats).
-        response_body: Raw response body text (enables request/response formats).
-        message_text: Pre-computed signed message text from the receipt (e.g.
-            "sha256hex:sha256hex"). When provided, tried first before all other
-            formats — enables Phase 3 verification from receipt hashes alone.
+        report_data: 64-byte REPORTDATA (128 hex chars) of a *verified* TDX
+            quote. The caller must only pass REPORTDATA from a quote whose
+            verification succeeded.
+        ecdsa_signature: 0x-prefixed 65-byte signature over the output claim.
+        message_signer: Signer address declared by the receipt (untrusted; it
+            must equal the recovered signer AND be bound to ``report_data``).
+        request_body: Raw request body. If given, hashes are recomputed from it.
+        response_body: Raw response body. If given, hashes are recomputed from it.
+        message_text: Signed message text reconstructed from receipt hashes
+            ("[model:]sha256(request):sha256(response)").
+        signed_model: Model name for the 3-part message format.
+        tls_cert_fingerprint: Hex SHA-256 of the serving TLS certificate SPKI,
+            for report data contracts that include it.
 
     Returns:
-        ModelIdentityVerificationResult with status, detected format, and
-        how many formats were tried.
+        ModelIdentityVerificationResult. ``VERIFIED`` only when the signature
+        covers the claim *and* the signer is bound to ``report_data``.
     """
     if not ecdsa_signature or not message_signer:
         return ModelIdentityVerificationResult(
@@ -56,257 +71,193 @@ def verify_model_identity(
             error="No signature or signer in attestation",
         )
 
+    declared = _normalize_hex(message_signer)
     try:
         return _verify_model_identity(
-            tdx_quote_hex, ecdsa_signature, message_signer,
-            model_signing_address, nonce, request_body, response_body,
-            message_text,
+            report_data, ecdsa_signature, declared, request_body, response_body,
+            message_text, signed_model, tls_cert_fingerprint,
         )
     except Exception as e:
         logger.exception("Model identity verification failed: %s", e)
         return ModelIdentityVerificationResult(
             status="FAILED",
-            declared_address=message_signer,
+            declared_address=declared,
             error=str(e),
         )
 
 
 def _verify_model_identity(
-    tdx_quote_hex: str,
+    report_data: str,
     ecdsa_signature: str,
-    message_signer: str,
-    model_signing_address: str,
-    nonce: str,
+    declared: str,
     request_body: str,
     response_body: str,
-    message_text: str = "",
+    message_text: str,
+    signed_model: str,
+    tls_cert_fingerprint: str,
 ) -> ModelIdentityVerificationResult:
-    """Internal model identity verification — probes all signing formats."""
-    declared = message_signer.lower()
-    if not declared.startswith("0x"):
-        declared = "0x" + declared
-
-    sig = ecdsa_signature.lower()
-    if not sig.startswith("0x"):
-        sig = "0x" + sig
-
-    total_formats = _count_formats(model_signing_address, nonce, request_body, response_body, message_text)
-    recovery = _probe_all_formats(
-        tdx_quote_hex, sig, model_signing_address, nonce,
-        declared, request_body, response_body, message_text,
-    )
-
-    if recovery is None:
-        has_io = bool(request_body or response_body)
-        hint = "" if has_io else " Provide --request-body / --response-body to enable request+response formats."
+    def fail(error: str, **kw) -> ModelIdentityVerificationResult:
         return ModelIdentityVerificationResult(
-            status="SKIPPED",
-            declared_address=declared,
-            formats_tried=total_formats,
-            error=f"Tried {total_formats} signing formats — none produced the declared signer address.{hint}",
+            status="FAILED", declared_address=declared, error=error, **kw
         )
 
-    detected_format, formats_tried = recovery
+    sig = _normalize_hex(ecdsa_signature)
+    if not _ADDRESS_RE.match(declared):
+        return fail("Declared signer is not a 20-byte Ethereum address")
+    if not _SIGNATURE_RE.match(sig):
+        return fail("Signature is not a 65-byte hex ECDSA signature")
+
+    texts, error = _claim_messages(request_body, response_body, message_text, signed_model)
+    if error:
+        return fail(error)
+    if not texts:
+        return fail("No request/response claim to verify the signature against")
+
+    candidates = _build_candidates(texts)
+    recovery = _recover_signer(candidates, sig, declared)
+    if recovery is None:
+        return fail("Signature could not be recovered", formats_tried=len(candidates))
+    label, attempts, recovered = recovery
+    if not label:
+        return fail(
+            f"Tried {attempts} signing formats; none recovers the declared signer",
+            signer_address=recovered or "", formats_tried=attempts,
+        )
+
+    scheme = bind_signer_to_report_data(report_data, recovered, tls_cert_fingerprint)
+    if scheme is None:
+        return fail(
+            "Signer is not bound to the attested TDX REPORTDATA: the quote does not commit to this "
+            "signing key (supply the TLS certificate fingerprint if the provider binds it)",
+            signer_address=recovered, addresses_match=True,
+            detected_format=label, formats_tried=attempts,
+        )
 
     return ModelIdentityVerificationResult(
         status="VERIFIED",
-        signer_address=declared,
+        signer_address=recovered,
         declared_address=declared,
         addresses_match=True,
-        detected_format=detected_format,
-        formats_tried=formats_tried,
+        signer_bound_to_report=True,
+        binding_scheme=scheme,
+        detected_format=label,
+        formats_tried=attempts,
     )
 
 
-def _probe_all_formats(
-    quote_hex: str,
-    signature: str,
-    model_signing_address: str,
-    nonce: str,
-    declared_address: str,
-    request_body: str,
-    response_body: str,
-    message_text: str = "",
-) -> Optional[tuple]:
-    """Try every known Ethereum signing format against the declared signer.
+def bind_signer_to_report_data(
+    report_data: str, signer_address: str, tls_cert_fingerprint: str = ""
+) -> Optional[str]:
+    """Check that REPORTDATA[0:32] commits to ``signer_address``.
 
-    Returns (format_label, attempts_count) if a format matches the declared
-    address, or None if no format matches.
+    Recognized contracts (the address is the 20-byte ECDSA signer):
+      * address zero-padded on the right to 32 bytes;
+      * SHA-256(address || tls_cert_fingerprint), fingerprint being the raw
+        32-byte SHA-256 of the TLS certificate SPKI.
+
+    Any other layout is unrecognized and therefore not bound (fail closed).
+
+    Returns the matching contract's label, or None.
     """
-    candidates = _build_candidates(quote_hex, model_signing_address, nonce, request_body, response_body, message_text)
-    attempts = 0
+    rd = _normalize_hex(report_data)
+    if rd.startswith("0x"):
+        rd = rd[2:]
+    signer = _normalize_hex(signer_address)
+    if len(rd) != 128 or not _HEX_RE.match(rd) or not _ADDRESS_RE.match(signer):
+        return None
 
-    for label, strategy, data in candidates:
-        attempts += 1
-        recovered = _try_recover(strategy, data, signature)
-        if recovered and recovered.lower() == declared_address.lower():
-            logger.debug("Signature format identified: %s", label)
-            return (label, attempts)
+    identity = bytes.fromhex(rd[:64])
+    addr = bytes.fromhex(signer[2:])
 
+    if identity == addr + bytes(32 - len(addr)):
+        return BINDING_PADDED_ADDRESS
+
+    fp = _normalize_hex(tls_cert_fingerprint)
+    if fp.startswith("0x"):
+        fp = fp[2:]
+    if fp:
+        if len(fp) != 64 or not _HEX_RE.match(fp):
+            return None
+        if identity == hashlib.sha256(addr + bytes.fromhex(fp)).digest():
+            return BINDING_TLS_HASH
     return None
 
 
-def _build_candidates(
-    quote_hex: str,
-    model_signing_address: str,
-    nonce: str,
-    request_body: str = "",
-    response_body: str = "",
-    message_text: str = "",
-) -> list:
-    """Build the full list of (label, strategy, data) candidates to probe.
+def _claim_messages(
+    request_body: str, response_body: str, message_text: str, signed_model: str
+) -> Tuple[List[str], Optional[str]]:
+    """Return the message texts the signature may cover, each naming request AND response.
 
-    Strategies:
-      "eip191_hexstr"  — encode_defunct(hexstr=data)      raw bytes + EIP-191 prefix
-      "eip191_text"    — encode_defunct(text=data)         UTF-8 text + EIP-191 prefix
-      "eip191_keccak"  — encode_defunct(primitive=data)    32-byte hash + EIP-191 prefix
-      "raw_hash"       — Account._recover_hash(data)       raw 32-byte hash, no prefix
+    Bodies, when supplied, are authoritative: hashes are recomputed from them
+    and must agree with any receipt-declared message.
     """
-    q_hex = quote_hex[2:] if quote_hex.startswith("0x") else quote_hex
-    q_bytes = bytes.fromhex(q_hex)
-
-    candidates = []
-
-    # ── Group 0: Pre-computed message text from receipt (Phase 3 fast path) ──
-    if message_text:
-        candidates += [
-            ("receipt message_text — EIP-191 text", "eip191_text", message_text),
-        ]
-
-    # ── Group 1: Full TDX quote ───────────────────────────────────────────────
-    candidates += [
-        ("TDX quote — EIP-191 raw bytes",         "eip191_hexstr", q_hex),
-        ("TDX quote — EIP-191 hex text",           "eip191_text",   quote_hex),
-        ("TDX quote — EIP-191 + keccak256",        "eip191_keccak", _keccak256(q_bytes)),
-        ("TDX quote — EIP-191 + sha256",           "eip191_keccak", _sha256(q_bytes)),
-        ("TDX quote — raw keccak256 (no prefix)",  "raw_hash",      _keccak256(q_bytes)),
-        ("TDX quote — raw sha256 (no prefix)",     "raw_hash",      _sha256(q_bytes)),
-    ]
-
-    # ── Group 2: model_signing_address (TDX report_data[0:32]) ───────────────
-    if model_signing_address:
-        m_hex = model_signing_address[2:] if model_signing_address.startswith("0x") else model_signing_address
-        m_bytes = bytes.fromhex(m_hex)
-        candidates += [
-            ("model_signing_address — EIP-191 raw bytes",           "eip191_hexstr", m_hex),
-            ("model_signing_address — EIP-191 hex text",            "eip191_text",   model_signing_address),
-            ("model_signing_address — EIP-191 + keccak256",         "eip191_keccak", _keccak256(m_bytes)),
-            ("model_signing_address — raw 32-byte hash (no prefix)","raw_hash",      m_bytes),
-            ("model_signing_address — raw keccak256 (no prefix)",   "raw_hash",      _keccak256(m_bytes)),
-        ]
-
-    # ── Group 3: nonce (TDX report_data[32:64]) ───────────────────────────────
-    if nonce:
-        n_hex = nonce[2:] if nonce.startswith("0x") else nonce
-        n_bytes = bytes.fromhex(n_hex)
-        candidates += [
-            ("nonce — EIP-191 raw bytes",             "eip191_hexstr", n_hex),
-            ("nonce — EIP-191 hex text",               "eip191_text",   nonce),
-            ("nonce — EIP-191 + keccak256",            "eip191_keccak", _keccak256(n_bytes)),
-            ("nonce — raw 32-byte hash (no prefix)",   "raw_hash",      n_bytes),
-            ("nonce — raw keccak256 (no prefix)",      "raw_hash",      _keccak256(n_bytes)),
-        ]
-
-    # ── Group 4: Combinations of attestation fields ───────────────────────────
-    if model_signing_address and nonce:
-        m_hex = model_signing_address[2:] if model_signing_address.startswith("0x") else model_signing_address
-        n_hex = nonce[2:] if nonce.startswith("0x") else nonce
-        m_bytes = bytes.fromhex(m_hex)
-        n_bytes = bytes.fromhex(n_hex)
-        candidates += [
-            ("keccak256(model_addr+nonce) — EIP-191",      "eip191_keccak", _keccak256(m_bytes + n_bytes)),
-            ("keccak256(nonce+model_addr) — EIP-191",      "eip191_keccak", _keccak256(n_bytes + m_bytes)),
-            ("keccak256(model_addr+nonce) — raw hash",     "raw_hash",      _keccak256(m_bytes + n_bytes)),
-            ("keccak256(nonce+model_addr) — raw hash",     "raw_hash",      _keccak256(n_bytes + m_bytes)),
-            ("model_addr+nonce concat — EIP-191 raw bytes","eip191_hexstr", m_hex + n_hex),
-        ]
-
-    # ── Group 5: Request + response body formats (Phala-style) ───────────────
+    if request_body and response_body:
+        req = hashlib.sha256(request_body.encode()).hexdigest()
+        resp = hashlib.sha256(response_body.encode()).hexdigest()
+        texts = [f"{req}:{resp}"]
+        if signed_model:
+            texts.append(f"{signed_model}:{req}:{resp}")
+        if message_text and message_text not in texts:
+            return [], "Receipt hashes do not match the supplied request/response bodies"
+        return texts, None
     if request_body or response_body:
-        req_hash = hashlib.sha256(request_body.encode()).hexdigest() if request_body else ""
-        resp_hash = hashlib.sha256(response_body.encode()).hexdigest() if response_body else ""
+        return [], "Both --request-body and --response-body are required"
+    return ([message_text] if message_text else []), None
 
-        if request_body and response_body:
-            # Canonical Phala format: "sha256(request):sha256(response)"
-            phala_text = f"{req_hash}:{resp_hash}"
-            candidates += [
-                ("sha256(request):sha256(response) — EIP-191 text",    "eip191_text",   phala_text),
-                ("sha256(request):sha256(response) — EIP-191 keccak",  "eip191_keccak", _keccak256(phala_text.encode())),
-                ("sha256(response):sha256(request) — EIP-191 text",    "eip191_text",   f"{resp_hash}:{req_hash}"),
-            ]
 
-        if request_body:
-            req_bytes = request_body.encode()
-            candidates += [
-                ("sha256(request) — EIP-191 text",      "eip191_text",   req_hash),
-                ("request body — EIP-191 raw text",     "eip191_text",   request_body),
-                ("keccak256(request) — EIP-191",        "eip191_keccak", _keccak256(req_bytes)),
-                ("keccak256(request) — raw hash",       "raw_hash",      _keccak256(req_bytes)),
-                ("sha256(request) — raw hash",          "raw_hash",      bytes.fromhex(req_hash)),
-            ]
-
-        if response_body:
-            resp_bytes = response_body.encode()
-            candidates += [
-                ("sha256(response) — EIP-191 text",     "eip191_text",   resp_hash),
-                ("response body — EIP-191 raw text",    "eip191_text",   response_body),
-                ("keccak256(response) — EIP-191",       "eip191_keccak", _keccak256(resp_bytes)),
-                ("keccak256(response) — raw hash",      "raw_hash",      _keccak256(resp_bytes)),
-                ("sha256(response) — raw hash",         "raw_hash",      bytes.fromhex(resp_hash)),
-            ]
-
-        if request_body and response_body:
-            req_bytes = request_body.encode()
-            resp_bytes = response_body.encode()
-            candidates += [
-                ("keccak256(request+response) — EIP-191",  "eip191_keccak", _keccak256(req_bytes + resp_bytes)),
-                ("keccak256(response+request) — EIP-191",  "eip191_keccak", _keccak256(resp_bytes + req_bytes)),
-                ("keccak256(request+response) — raw hash", "raw_hash",      _keccak256(req_bytes + resp_bytes)),
-            ]
-
+def _build_candidates(texts: List[str]) -> list:
+    """Build (label, strategy, data) candidates. Each commits to a full request+response claim."""
+    candidates = []
+    for text in texts:
+        digest = _keccak256(text.encode())
+        candidates += [
+            ("EIP-191 text of signed message", "eip191_text", text),
+            ("EIP-191 keccak256 of signed message", "eip191_keccak", digest),
+            ("raw keccak256 of signed message", "raw_hash", digest),
+        ]
     return candidates
+
+
+def _recover_signer(candidates: list, signature: str, declared: str) -> Optional[tuple]:
+    """Return (label, attempts, recovered) for the first format that recovers ``declared``.
+
+    If no format does, returns the first format's recovered address (for the
+    error report) with label "" so callers can tell it from a match.
+    """
+    attempts = 0
+    first = None
+    for label, strategy, data in candidates:
+        attempts += 1
+        recovered = _try_recover(strategy, data, signature)
+        recovered = recovered.lower() if recovered else None
+        if first is None:
+            first = recovered
+        if recovered == declared:
+            return label, attempts, recovered
+    return ("", attempts, first) if first else None
 
 
 def _try_recover(strategy: str, data, signature: str) -> Optional[str]:
     """Attempt signature recovery for a single (strategy, data) pair."""
     try:
-        if strategy == "eip191_hexstr":
-            eth_msg = encode_defunct(hexstr=data)
-            return Account.recover_message(eth_msg, signature=signature)
-
-        elif strategy == "eip191_text":
-            eth_msg = encode_defunct(text=data)
-            return Account.recover_message(eth_msg, signature=signature)
-
-        elif strategy == "eip191_keccak":
-            eth_msg = encode_defunct(primitive=data)
-            return Account.recover_message(eth_msg, signature=signature)
-
-        elif strategy == "raw_hash":
-            if isinstance(data, bytes) and len(data) == 32:
-                return Account._recover_hash(data, signature=signature)
-
+        if strategy == "eip191_text":
+            return Account.recover_message(encode_defunct(text=data), signature=signature)
+        if strategy == "eip191_keccak":
+            return Account.recover_message(encode_defunct(primitive=data), signature=signature)
+        if strategy == "raw_hash":
+            return Account._recover_hash(data, signature=signature)
     except Exception as e:
         logger.debug("Recovery failed [%s]: %s", strategy, type(e).__name__)
-
     return None
 
 
-def _count_formats(
-    model_signing_address: str, nonce: str,
-    request_body: str = "", response_body: str = "",
-    message_text: str = "",
-) -> int:
-    """Return total number of formats that would be tried."""
-    return len(_build_candidates("00" * 32, model_signing_address, nonce, request_body, response_body, message_text))
+def _normalize_hex(value: str) -> str:
+    value = (value or "").strip().lower()
+    if value and not value.startswith("0x") and _HEX_RE.match(value):
+        return "0x" + value
+    return value
 
-
-# ── Hashing helpers ───────────────────────────────────────────────────────────
 
 def _keccak256(data: bytes) -> bytes:
     from eth_hash.auto import keccak
     return keccak(data)
-
-
-def _sha256(data: bytes) -> bytes:
-    return hashlib.sha256(data).digest()

@@ -24,8 +24,8 @@ def verify_nonce_binding(
     Returns:
         Tuple of (binding_valid, detail_message).
     """
-    if not tdx_result.nonce:
-        return False, "TDX nonce is empty"
+    if not tdx_result.nonce or not any(c != "0" for c in tdx_result.nonce):
+        return False, "TDX nonce is empty or all zero"
 
     if not nvidia_results:
         return False, "No NVIDIA GPU results to bind"

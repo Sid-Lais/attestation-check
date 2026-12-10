@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 from cryptography import x509
@@ -13,14 +11,14 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives import hashes
 
 from tee_verify.models import NvidiaGPUVerificationResult, NvidiaEvidence
+from tee_verify.pki import ChainError, load_pinned_roots, verify_chain
 from tee_verify.nvidia.parser import parse_cert_chain, parse_evidence
 from tee_verify.nvidia.ocsp import check_chain_ocsp
-from tee_verify.nvidia.rim import fetch_rim, fetch_vbios_rim, validate_measurements
+from tee_verify.nvidia.rim import RIMError, fetch_rim, fetch_vbios_rim, validate_measurements
 
 logger = logging.getLogger(__name__)
 
-_CERTS_DIR = Path(__file__).parent.parent / "certs"
-_NVIDIA_ROOT_CA_PATH = _CERTS_DIR / "nvidia_root_ca.pem"
+_NVIDIA_ROOT_CA_FILE = "nvidia_root_ca.pem"
 
 
 def verify_gpu(
@@ -65,128 +63,80 @@ def _verify_gpu(
     # Step 1: Parse certificate chain
     certs = parse_cert_chain(cert_data)
 
-    # Step 2: Verify certificate chain
+    # Step 2: Verify certificate chain against the pinned NVIDIA roots
+    # (includes validity periods and CA constraints)
     chain_valid, chain_error = _verify_cert_chain(certs)
+    if not chain_valid:
+        # Do not touch the network (OCSP/RIM) on behalf of an untrusted chain:
+        # its AIA URLs are attacker-controlled.
+        return _failed(gpu_index, architecture, chain_error)
 
-    # Step 3: Check cert validity dates
-    now = datetime.now(timezone.utc)
-    for i, cert in enumerate(certs):
-        not_before = cert.not_valid_before_utc if hasattr(cert, 'not_valid_before_utc') else cert.not_valid_before.replace(tzinfo=timezone.utc)
-        not_after = cert.not_valid_after_utc if hasattr(cert, 'not_valid_after_utc') else cert.not_valid_after.replace(tzinfo=timezone.utc)
-        if now < not_before or now > not_after:
-            logger.warning("Certificate %d is outside validity period", i)
-            # Don't fail on date check for certs with 9999 expiry (NVIDIA root)
-
-    # Step 4: OCSP check
-    ocsp_status = "skipped"
-    if not offline:
-        try:
-            ocsp_results = check_chain_ocsp(certs)
-            ocsp_statuses = [r[0] for r in ocsp_results]
-            if not ocsp_statuses or all(s == "skipped" for s in ocsp_statuses):
-                ocsp_status = "skipped (no AIA)"
-            elif any(s == "revoked" for s in ocsp_statuses):
-                ocsp_status = "revoked"
-            elif all(s in ("good", "skipped") for s in ocsp_statuses) and any(s == "good" for s in ocsp_statuses):
-                ocsp_status = "good"
-            else:
-                ocsp_status = "unknown"
-        except Exception as e:
-            logger.warning("OCSP check failed for GPU %d: %s", gpu_index, e)
-            ocsp_status = f"error: {e}"
-    else:
-        ocsp_status = "skipped (offline)"
-
-    # Step 5: Parse evidence
+    # Step 3: Parse evidence (strict: raises on malformed or inconsistent data)
     evidence = parse_evidence(evidence_data)
 
-    # Step 6: Verify evidence signature using device cert public key
+    # Step 4: Verify evidence signature using the device cert public key. This
+    # authenticates the measurements and the nonce (request and response).
     sig_valid, sig_error = _verify_evidence_signature(evidence, certs[0])
+    if not sig_valid:
+        return _failed(gpu_index, architecture, f"Evidence signature: {sig_error}", cert_chain_valid=True)
+    if not evidence.records:
+        return _failed(
+            gpu_index, architecture, "Evidence contains no firmware measurements",
+            cert_chain_valid=True, evidence_signature_valid=True,
+        )
 
-    # Step 7: RIM validation (Phase 2) — compare firmware measurements against
-    # NVIDIA's published Reference Integrity Manifest
-    rim_valid: Optional[bool] = None
-    rim_status = "skipped"
-    rim_mismatches = 0
+    # Step 5: OCSP revocation of the CA chain. Online mode is a request for
+    # revocation and RIM assurance, so inability to obtain it is a failure.
+    ocsp_status = "skipped (offline)"
+    if not offline:
+        results = check_chain_ocsp(certs)
+        statuses = [r[0] for r in results]
+        if "revoked" in statuses:
+            ocsp_status = "revoked"
+        elif not statuses:
+            ocsp_status = "skipped (no intermediates)"
+        elif all(st == "good" for st in statuses):
+            ocsp_status = "good"
+        else:
+            ocsp_status = "error: " + "; ".join(r[1] for r in results if r[0] != "good")
 
-    if not offline and evidence.records:
-        try:
-            rim = fetch_rim(certs, evidence.opaque_fields)
-            if rim:
-                rim_ok, mismatches = validate_measurements(evidence.records, rim)
-                rim_valid = rim_ok
-                rim_mismatches = len(mismatches)
-                if rim_ok:
-                    covered = sum(1 for r in evidence.records if r.get("index") in rim)
-                    rim_status = f"pass ({covered} measurements matched)"
-                else:
-                    rim_status = f"fail ({rim_mismatches} mismatch(es))"
-                    logger.warning(
-                        "GPU %d RIM validation: %d mismatch(es)", gpu_index, rim_mismatches
-                    )
-            else:
-                rim_status = "skipped (RIM unavailable)"
-        except Exception as e:
-            logger.warning("GPU %d RIM validation error: %s", gpu_index, e)
-            rim_status = f"error: {e}"
-    elif offline:
-        rim_status = "skipped (offline)"
-    elif not evidence.records:
-        rim_status = "skipped (no measurements)"
+    # Steps 6-7: driver and VBIOS RIMs, authenticated by NVIDIA's XML signature.
+    rim_valid, rim_status, rim_mismatches = None, "skipped (offline)", 0
+    vbios_rim_valid, vbios_rim_status, vbios_rim_mismatches = None, "skipped (offline)", 0
+    if not offline:
+        rim_valid, rim_status, rim_mismatches = _check_rim(
+            lambda: fetch_rim(certs, evidence.opaque_fields), evidence.records, gpu_index, "Driver"
+        )
+        vbios_rim_valid, vbios_rim_status, vbios_rim_mismatches = _check_rim(
+            lambda: fetch_vbios_rim(evidence.opaque_fields), evidence.records, gpu_index, "VBIOS"
+        )
 
-    # Step 8: VBIOS RIM validation (Phase 2b)
-    vbios_rim_valid: Optional[bool] = None
-    vbios_rim_status = "skipped"
-    vbios_rim_mismatches = 0
-
-    if not offline and evidence.records:
-        try:
-            vbios_rim = fetch_vbios_rim(evidence.opaque_fields)
-            if vbios_rim:
-                vbios_ok, vbios_mm = validate_measurements(evidence.records, vbios_rim)
-                vbios_rim_valid = vbios_ok
-                vbios_rim_mismatches = len(vbios_mm)
-                if vbios_ok:
-                    covered = sum(1 for r in evidence.records if r.get("index") in vbios_rim)
-                    vbios_rim_status = f"pass ({covered} measurements matched)"
-                else:
-                    vbios_rim_status = f"fail ({vbios_rim_mismatches} mismatch(es))"
-                    logger.warning("GPU %d VBIOS RIM: %d mismatch(es)", gpu_index, vbios_rim_mismatches)
-            else:
-                vbios_rim_status = "skipped (RIM unavailable)"
-        except Exception as e:
-            logger.warning("GPU %d VBIOS RIM error: %s", gpu_index, e)
-            vbios_rim_status = f"skipped (error: {e})"
-    elif offline:
-        vbios_rim_status = "skipped (offline)"
-
-    # Determine overall status
+    # Determine overall status (chain, signature and measurements already passed)
     status = "VERIFIED"
     error = None
-    if not chain_valid:
-        status = "FAILED"
-        error = chain_error
-    elif ocsp_status == "revoked":
-        status = "FAILED"
-        error = "Certificate has been revoked"
+    if ocsp_status == "revoked":
+        status, error = "FAILED", "Certificate has been revoked"
+    elif ocsp_status.startswith("error"):
+        status, error = "FAILED", f"OCSP: {ocsp_status[7:]}"
+    elif rim_status.startswith("error"):
+        status, error = "FAILED", f"Driver RIM: {rim_status[7:]}"
     elif rim_valid is False:
         status = "FAILED"
         error = f"Driver RIM validation failed: {rim_mismatches} measurement mismatch(es)"
+    elif vbios_rim_status.startswith("error"):
+        status, error = "FAILED", f"VBIOS RIM: {vbios_rim_status[7:]}"
     elif vbios_rim_valid is False:
         status = "FAILED"
         error = f"VBIOS RIM validation failed: {vbios_rim_mismatches} measurement mismatch(es)"
-    elif not sig_valid:
-        logger.warning(
-            "GPU %d evidence signature verification: %s", gpu_index, sig_error
-        )
 
     return NvidiaGPUVerificationResult(
         status=status,
         gpu_index=gpu_index,
         architecture=architecture,
-        cert_chain_valid=chain_valid,
+        cert_chain_valid=True,
         ocsp_status=ocsp_status,
-        evidence_signature_valid=sig_valid,
+        evidence_signature_valid=True,
+        # Authenticated by the device signature under a pinned chain.
         nonce=evidence.nonce,
         measurement_count=len(evidence.records),
         rim_valid=rim_valid,
@@ -199,88 +149,50 @@ def _verify_gpu(
     )
 
 
+def _check_rim(fetch, records: list, gpu_index: int, label: str):
+    """Fetch an authenticated RIM and compare. Returns (valid, status, mismatches)."""
+    try:
+        rim = fetch()
+    except RIMError as e:
+        logger.warning("GPU %d %s RIM error: %s", gpu_index, label, e)
+        return None, f"error: {e}", 0
+    ok, mismatches = validate_measurements(records, rim)
+    if ok:
+        covered = sum(1 for r in records if r.get("index") in {i + 1 for i in rim})
+        return True, f"pass ({covered} measurements matched)", 0
+    if not mismatches:
+        return None, "error: no evidence measurement is covered by the RIM", 0
+    logger.warning("GPU %d %s RIM: %d mismatch(es)", gpu_index, label, len(mismatches))
+    return False, f"fail ({len(mismatches)} mismatch(es))", len(mismatches)
+
+
+def _failed(
+    gpu_index: int,
+    architecture: str,
+    error: Optional[str],
+    cert_chain_valid: bool = False,
+    evidence_signature_valid: bool = False,
+) -> NvidiaGPUVerificationResult:
+    """Result for a GPU that failed a mandatory check. Carries no nonce."""
+    return NvidiaGPUVerificationResult(
+        status="FAILED",
+        gpu_index=gpu_index,
+        architecture=architecture,
+        cert_chain_valid=cert_chain_valid,
+        evidence_signature_valid=evidence_signature_valid,
+        error=error,
+    )
+
+
 def _verify_cert_chain(
     certs: list[x509.Certificate],
 ) -> tuple[bool, Optional[str]]:
-    """Verify the NVIDIA GPU certificate chain.
-
-    Chain order: [device, intermediate1, intermediate2, nvidia_root]
-    """
-    if len(certs) < 2:
-        # Single certificate (leaf only) - verify it's a valid NVIDIA cert
-        # but note that full chain validation requires intermediate + root certs
-        subject = certs[0].subject.rfc4514_string()
-        if "NVIDIA" in subject:
-            return True, None
-        return False, "Single certificate does not appear to be from NVIDIA"
-
-    # Load NVIDIA Root CA if available
-    nvidia_root = None
-    if _NVIDIA_ROOT_CA_PATH.exists():
-        try:
-            nvidia_root_pem = _NVIDIA_ROOT_CA_PATH.read_bytes()
-            nvidia_root = x509.load_pem_x509_certificate(nvidia_root_pem)
-        except Exception as e:
-            logger.warning("Failed to load NVIDIA Root CA: %s", e)
-
-    # Verify each link in the chain
-    for i in range(len(certs) - 1):
-        child = certs[i]
-        parent = certs[i + 1]
-        try:
-            pub_key = parent.public_key()
-            if isinstance(pub_key, ec.EllipticCurvePublicKey):
-                pub_key.verify(
-                    child.signature,
-                    child.tbs_certificate_bytes,
-                    ec.ECDSA(child.signature_hash_algorithm),
-                )
-            else:
-                # RSA or other key types
-                from cryptography.hazmat.primitives.asymmetric import padding
-                pub_key.verify(
-                    child.signature,
-                    child.tbs_certificate_bytes,
-                    padding.PKCS1v15(),
-                    child.signature_hash_algorithm,
-                )
-        except InvalidSignature:
-            return False, f"Certificate {i} not signed by certificate {i+1}"
-        except Exception as e:
-            return False, f"Chain verification error at cert {i}: {e}"
-
-    # Verify the chain root
-    chain_root = certs[-1]
-
-    # First try: verify against our stored NVIDIA Root CA (if it signs the chain root)
-    if nvidia_root is not None:
-        try:
-            nvidia_root.public_key().verify(
-                chain_root.signature,
-                chain_root.tbs_certificate_bytes,
-                ec.ECDSA(chain_root.signature_hash_algorithm),
-            )
-            return True, None  # stored root signs the chain root
-        except Exception:
-            pass  # stored root doesn't sign it — fall through to self-signed check
-
-    # Second: accept a self-signed root if it has NVIDIA in the subject
-    # (handles chains where root is NVIDIA Device Identity CA etc.)
-    chain_root_subject = chain_root.subject.rfc4514_string()
-    if chain_root.subject == chain_root.issuer and "NVIDIA" in chain_root_subject:
-        try:
-            chain_root.public_key().verify(
-                chain_root.signature,
-                chain_root.tbs_certificate_bytes,
-                ec.ECDSA(chain_root.signature_hash_algorithm),
-            )
-            return True, None  # valid self-signed NVIDIA root
-        except InvalidSignature:
-            return False, "Chain root self-signature is invalid"
-        except Exception as e:
-            return False, f"Root CA verification error: {e}"
-
-    return False, "Chain root not signed by NVIDIA Root CA"
+    """Verify the GPU certificate chain ([device, ICAs..., root]) against pinned roots."""
+    try:
+        verify_chain(certs, load_pinned_roots(_NVIDIA_ROOT_CA_FILE))
+    except ChainError as e:
+        return False, f"Certificate chain: {e}"
+    return True, None
 
 
 def _verify_evidence_signature(

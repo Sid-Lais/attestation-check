@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tee-verify"
-version = "1.0.0"
+version = "1.0.1"
 description = "Independent verification of TEE attestation receipts"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -26,7 +26,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "cryptography>=41.0.0",
+    "cryptography>=43.0.0",
+    "lxml>=4.9.0",
     "requests>=2.31.0",
     "click>=8.1.0",
     "eth-account>=0.10.0",
@@ -49,6 +50,9 @@ Issues = "https://github.com/Sid-Lais/attestation-check/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+tee_verify = ["certs/*.pem"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

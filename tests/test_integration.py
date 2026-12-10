@@ -33,9 +33,14 @@ def test_full_composite_verification_offline():
     # Session binding
     assert result.nonce_binding_valid is True
 
-    # Model identity
+    # Hardware evidence is genuine; the receipt's signer is not bound to the
+    # quote's REPORTDATA without the TLS fingerprint, so the composite fails closed.
+    assert result.tdx.status == "VERIFIED"
+    assert all(g.status == "VERIFIED" for g in result.nvidia_gpus)
     assert result.model_identity is not None
-    assert result.model_identity.status == "VERIFIED"
+    assert result.model_identity.status == "FAILED"
+    assert result.model_identity.signer_bound_to_report is False
+    assert result.overall_status == "FAILED"
 
     # Verified timestamp
     assert result.verified_at != ""
@@ -72,6 +77,7 @@ def test_tdx_only_verification():
     result = verify_composite(tdx_quote_hex=receipt.tdx_quote_hex, offline=True)
 
     assert result.tdx is not None
+    assert result.tdx.status == "VERIFIED"
     assert result.nvidia_gpus == []
     assert result.nonce_binding_valid is False
 
