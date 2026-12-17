@@ -8,7 +8,7 @@ version = "1.0.1"
 description = "Independent verification of TEE attestation receipts"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [{name = "ORGN", email = "security@orgn.com"}]
 keywords = [
     "tee", "attestation", "tdx", "nvidia", "confidential-computing",
@@ -20,7 +20,6 @@ classifiers = [
     "Topic :: Security :: Cryptography",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -58,7 +57,7 @@ tee_verify = ["certs/*.pem"]
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 
 [tool.ruff.lint]
