@@ -22,7 +22,7 @@ Thank you for your interest in contributing to tee-verify! This project is maint
 ## Code Style
 
 - We use [ruff](https://github.com/astral-sh/ruff) for linting
-- Target Python 3.9+
+- Target Python 3.10+
 - Line length limit: 100 characters
 - Write tests for all new functionality
 
