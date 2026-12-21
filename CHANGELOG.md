@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-Upgrade from 1.0.0 is strongly recommended: 1.0.0 could report `VERIFIED` for forged evidence. Reported privately by Lei Peng.
+Upgrade from 1.0.0 is strongly recommended: 1.0.0 could report `VERIFIED` for forged evidence. Issues V21 to V24 were reported privately by Lei Peng, National University of Singapore (NUS).
 
 - **TDX quotes are anchored to Intel.** 1.0.0 accepted a quote whose body signature verified under the attestation key embedded in the same untrusted quote, even with no certificate chain, so a wholly fabricated quote could be `VERIFIED`. Verification now requires the PCK chain to end in the pinned Intel SGX Root CA, the PCK to sign the QE report, the QE to be Intel's TDX Quoting Enclave, and the QE report to commit to the attestation key. The quote's signature data is parsed structurally; certificates are no longer scanned from arbitrary offsets.
 - **Model output signer is bound to the TDX report.** 1.0.0 accepted a signature by whatever signer the receipt declared, so a genuine receipt's hardware evidence could be paired with an attacker-signed output claim. The recovered signer must now be bound to the verified quote's `REPORTDATA`. Formats that did not cover both request and response (quote, nonce and single-sided probes) are removed. Any receipt output claim that does not verify makes the composite `FAILED`.
